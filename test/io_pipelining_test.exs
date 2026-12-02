@@ -178,22 +178,20 @@ defmodule NetRunner.IOPipeliningTest do
     # handle_info/2 the message is silently dropped, enif_select is not armed
     # (the pass stopped short of EAGAIN), draining stops dead and the child
     # blocks forever on a full stderr pipe — so this fails on await_exit.
-    # stderr_drain_chunks: 1 makes every non-empty pass yield, so the path is
-    # exercised deterministically; the trace proves the resume message ran.
+    # Gate the producer until tracing is enabled: a fast child could otherwise
+    # finish every drain pass before the observer was attached.
     test "draining resumes after a pass exhausts its chunk budget" do
       mb = 8
       total = mb * 1_048_576
 
-      pid =
-        start_proc("sh", ["-c", "dd if=/dev/zero bs=1048576 count=#{mb} status=none >&2"],
-          stderr_drain_chunks: 1
-        )
-
+      cmd = "read -r go && exec dd if=/dev/zero bs=1048576 count=#{mb} >&2 2>/dev/null"
+      pid = start_proc("sh", ["-c", cmd], stderr_drain_chunks: 1)
       :erlang.trace(pid, true, [:receive])
+      assert :ok = Proc.write(pid, "\n")
 
       assert {:ok, 0} = Proc.await_exit(pid, 30_000)
       assert_receive {:trace, ^pid, :receive, :consume_stderr_more}, 5_000
-      eventually(fn -> Proc.stats(pid).bytes_err == total end, 5_000)
+      assert Proc.stats(pid).bytes_err == total
     end
   end
 

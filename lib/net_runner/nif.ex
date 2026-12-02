@@ -15,6 +15,7 @@ defmodule NetRunner.Nif do
 
   def nif_handoff_receiver(_borrowed_socket_fd), do: :erlang.nif_error(:not_loaded)
   def nif_receive_fds(_receiver, _pty), do: :erlang.nif_error(:not_loaded)
+  def nif_pipe_readable_bytes(_resource), do: :erlang.nif_error(:not_loaded)
   def nif_read(_resource, _max_bytes), do: :erlang.nif_error(:not_loaded)
   def nif_write(_resource, _data), do: :erlang.nif_error(:not_loaded)
   def nif_close(_resource), do: :erlang.nif_error(:not_loaded)

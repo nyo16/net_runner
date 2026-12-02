@@ -25,6 +25,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -408,6 +409,31 @@ static ERL_NIF_TERM nif_receive_fds(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     if (n < 0) return fd_error(env, errno_to_atom(err));
     if (n == 0 && !CMSG_FIRSTHDR(&msg)) return fd_error(env, "closed");
     return adopt_rights(env, &msg, n == 0 ? -1 : byte, pty);
+}
+
+/* Snapshot of unread pipe bytes. Query under the resource lock, just like
+ * read: down/close must not recycle the fd between lookup and ioctl. */
+static ERL_NIF_TERM nif_pipe_readable_bytes(ErlNifEnv *env, int argc,
+                                            const ERL_NIF_TERM argv[]) {
+    ASSERT_ARGC(env, argc, 1);
+    io_resource_t *res;
+    if (!enif_get_resource(env, argv[0], io_resource_type, (void **)&res))
+        return enif_make_badarg(env);
+
+    enif_mutex_lock(res->lock);
+    if (res->closed || res->fd < 0) {
+        enif_mutex_unlock(res->lock);
+        return fd_error(env, "closed");
+    }
+    int count, rc;
+    do {
+        rc = ioctl(res->fd, FIONREAD, &count);
+    } while (rc < 0 && errno == EINTR);
+    int err = errno;
+    enif_mutex_unlock(res->lock);
+
+    if (rc < 0) return fd_error(env, errno_to_atom(err));
+    return enif_make_tuple2(env, atom_ok, enif_make_uint(env, (unsigned int)count));
 }
 
 /*
@@ -872,6 +898,7 @@ static int load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
 static ErlNifFunc nif_funcs[] = {
     {"nif_handoff_receiver", 1, nif_handoff_receiver, 0},
     {"nif_receive_fds", 2, nif_receive_fds, 0},
+    {"nif_pipe_readable_bytes", 1, nif_pipe_readable_bytes, 0},
     {"nif_read", 2, nif_read, 0},
     {"nif_write", 2, nif_write, 0},
     {"nif_close", 1, nif_close, 0},

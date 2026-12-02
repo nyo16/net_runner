@@ -96,8 +96,8 @@ defmodule NetRunner.Process.Options do
     validate_cwd!(Keyword.get(opts, :cwd, nil))
     validate_no_new_privs!(Keyword.get(opts, :no_new_privs, false))
     validate_pipe_size!(Keyword.get(opts, :pipe_size, :grown))
-    validate_budget!(:write_budget, Keyword.get(opts, :write_budget))
-    validate_budget!(:stderr_drain_chunks, Keyword.get(opts, :stderr_drain_chunks))
+    validate_budget!(:write_budget, opts)
+    validate_budget!(:stderr_drain_chunks, opts)
     environment = normalize_env!(Keyword.get(opts, :env, nil))
     require_linux_for_isolation!(opts)
     warn_if_prefixed(requested_cgroup_path, Keyword.get(opts, :cgroup_path, nil))
@@ -330,13 +330,18 @@ defmodule NetRunner.Process.Options do
     raise ArgumentError, ":no_new_privs must be a boolean, got: #{inspect(value)}"
   end
 
-  # Test hooks (:write_budget, :stderr_drain_chunks): a budget below 1 would
-  # never make progress.
-  defp validate_budget!(_key, nil), do: :ok
-  defp validate_budget!(_key, n) when is_integer(n) and n >= 1, do: :ok
+  # Test hooks: omission selects the default; explicit nil is not a budget.
+  defp validate_budget!(key, opts) do
+    case Keyword.fetch(opts, key) do
+      :error ->
+        :ok
 
-  defp validate_budget!(key, value) do
-    raise ArgumentError, "#{inspect(key)} must be a positive integer, got: #{inspect(value)}"
+      {:ok, n} when is_integer(n) and n >= 1 ->
+        :ok
+
+      {:ok, value} ->
+        raise ArgumentError, "#{inspect(key)} must be a positive integer, got: #{inspect(value)}"
+    end
   end
 
   defp validate_cwd!(nil), do: :ok

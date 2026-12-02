@@ -5,6 +5,12 @@ defmodule NetRunner.Process do
   Handles read/write on pipes, graceful shutdown, and exit status tracking.
   Uses NIF-backed async I/O with `enif_select` for backpressure.
 
+  In pipe mode with `stderr: :consume`, `await_exit/2` returns after the
+  server has accounted for stderr already buffered at exit. `stderr_tail/1`
+  then contains the final retained bytes in write order. The server does not
+  wait for EOF from descendants that inherited stderr, or include their
+  later writes. With `stderr: :disabled`, callers still read stderr themselves.
+
   ## PTY mode
 
   Pass `pty: true` to get a pseudo-terminal. This is for **interactive and
@@ -68,6 +74,9 @@ defmodule NetRunner.Process do
   # Graceful stop budget for stop/1. terminate/2 only closes FDs and a Port,
   # so this is a backstop against a wedged server, not an expected wait.
   @stop_timeout_ms 5_000
+
+  # Largest portable finite BEAM receive timeout (unsigned 32-bit ms).
+  @max_wait_timeout 0xFFFF_FFFF
 
   # --- Public API ---
 
@@ -276,10 +285,44 @@ defmodule NetRunner.Process do
     :exit, _ -> :timeout
   end
 
-  @doc "Wait for the process to exit. Returns `{:ok, exit_status}`."
+  @doc """
+  Wait for the process to exit. Returns `{:ok, exit_status}`.
+
+  A finite timeout exits the caller like `GenServer.call/3`; abandoning the
+  wait does not stop the OS process or affect other waiters.
+  Finite timeouts are milliseconds in `0..4_294_967_295`; use `:infinity`
+  for an unbounded wait.
+  """
   @spec await_exit(GenServer.server(), timeout()) :: {:ok, non_neg_integer()}
-  def await_exit(process, timeout \\ :infinity) do
-    GenServer.call(process, :await_exit, timeout)
+  def await_exit(process, timeout \\ :infinity)
+
+  def await_exit(process, :infinity), do: GenServer.call(process, :await_exit, :infinity)
+
+  def await_exit(_process, timeout) when is_integer(timeout) and timeout > @max_wait_timeout do
+    raise ArgumentError, "await_exit timeout exceeds #{@max_wait_timeout} milliseconds"
+  end
+
+  def await_exit(process, timeout) when is_integer(timeout) and timeout >= 0 do
+    # GenServer.call starts its receive timeout after name resolution, which
+    # can itself block (e.g. a custom :via registry). Start the cleanup
+    # deadline at the same boundary, and don't look the name up twice.
+    target = GenServer.whereis(process)
+    if is_nil(target), do: exit_await_call(:noproc, process, timeout)
+
+    request = {:await_exit, timeout, System.monotonic_time(:millisecond) + timeout}
+
+    try do
+      GenServer.call(target, request, timeout)
+    catch
+      # The timeout belongs to the call, not the server's housekeeping
+      # timer. Preserve its public exit reason without exposing the payload.
+      :exit, {reason, {GenServer, :call, [^target, ^request, ^timeout]}} ->
+        exit_await_call(reason, process, timeout)
+    end
+  end
+
+  defp exit_await_call(reason, process, timeout) do
+    exit({reason, {GenServer, :call, [process, :await_exit, timeout]}})
   end
 
   @doc "Get the OS PID."
@@ -378,18 +421,10 @@ defmodule NetRunner.Process do
 
         state = %{state | watcher: watcher}
 
-        # Start reading stderr in :consume mode
-        if state.stderr_mode == :consume do
-          kick_stderr_read(state)
-        end
-
-        # A child that exited before spawn_process/3 returned delivered its
-        # exit status in the same recvmsg as MSG_CHILD_STARTED, so parse the
-        # carry before anything else. Then arm the socket so later frames
-        # arrive as messages instead of waiting for the shepherd Port to die.
-        state = arm_uds(state)
-
-        {:ok, state}
+        # Commit any initial stderr bytes *before* parsing the exit report.
+        # A self-send carrying the first read could otherwise run after a
+        # later read, or even after an exit waiter has been answered.
+        {:ok, state |> maybe_consume_stderr() |> arm_uds()}
 
       {:error, reason} ->
         {:stop, reason}
@@ -453,12 +488,18 @@ defmodule NetRunner.Process do
     end
   end
 
-  def handle_call(:await_exit, from, state) do
-    if state.status == :exited do
-      {:reply, {:ok, state.exit_status}, state}
-    else
-      {:noreply, %{state | awaiting_exit: [from | state.awaiting_exit]}}
-    end
+  def handle_call(:await_exit, from, state), do: wait_for_exit(state, from, :infinity)
+
+  def handle_call({:await_exit, timeout, deadline}, {caller, _tag} = from, state) do
+    # Don't renew a local wait's budget after queueing behind other work.
+    # Monotonic clocks aren't shared across nodes; there the timer bounds
+    # retention from registration. The caller's own timeout always applies.
+    remaining =
+      if node(caller) == node(),
+        do: max(0, deadline - System.monotonic_time(:millisecond)),
+        else: timeout
+
+    wait_for_exit(state, from, remaining)
   end
 
   def handle_call(:os_pid, _from, state) do
@@ -490,6 +531,25 @@ defmodule NetRunner.Process do
     if state.owner_ref, do: Process.demonitor(state.owner_ref, [:flush])
     {:reply, :ok, %{state | owner_ref: Process.monitor(owner)}}
   end
+
+  defp wait_for_exit(%{status: :exited} = state, _from, _timeout) do
+    {:reply, {:ok, state.exit_status}, state}
+  end
+
+  defp wait_for_exit(state, _from, 0), do: {:noreply, state}
+
+  defp wait_for_exit(state, {caller, _tag} = from, timeout) do
+    ref = Process.monitor(caller)
+    # A caught call timeout doesn't kill its caller. Expire each registration
+    # independently, even if its registered server name is later rebound.
+    timer =
+      if timeout != :infinity, do: Process.send_after(self(), {:expire_waiter, ref}, timeout)
+
+    {:noreply, %{state | awaiting_exit: Map.put(state.awaiting_exit, ref, {from, timer})}}
+  end
+
+  defp cancel_waiter_timer(nil), do: :ok
+  defp cancel_waiter_timer(timer), do: Process.cancel_timer(timer, async: true, info: false)
 
   # Only signals whose default disposition terminates the child move the
   # state machine to :exiting; SIGSTOP/SIGCONT/SIGWINCH-style signals leave a
@@ -551,31 +611,32 @@ defmodule NetRunner.Process do
     {:noreply, state}
   end
 
-  # A parked caller (read/write) died — drop its entries silently instead of
-  # letting them linger until process exit. The owner case is handled first.
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, state)
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{owner_ref: ref} = state)
       when is_reference(ref) do
-    if ref == state.owner_ref do
-      on_owner_down(state)
-    else
-      case Operations.pop_by_monitor(state.operations, ref) do
-        {[], _ops} ->
-          {:noreply, state}
+    on_owner_down(state)
+  end
 
-        {_ops_removed, ops} ->
-          {:noreply, %{state | operations: ops}}
-      end
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    case Map.pop(state.awaiting_exit, ref) do
+      {{_from, timer}, waiters} ->
+        cancel_waiter_timer(timer)
+        {:noreply, %{state | awaiting_exit: waiters}}
+
+      {nil, _} ->
+        {_removed, ops} = Operations.pop_by_monitor(state.operations, ref)
+        {:noreply, %{state | operations: ops}}
     end
   end
 
-  # Initial stderr chunk from kick_stderr_read in init/1. Without this clause
-  # the data would be silently dropped by the catch-all below.
-  def handle_info({:stderr_data, data}, state) when is_binary(data) do
-    stats = Stats.record_read_stderr(state.stats, byte_size(data))
-    tail = append_stderr_tail(state.stderr_tail, state.stderr_tail_bytes, data)
-    state = %{state | stderr_tail: tail, stats: stats}
-    # Drain anything else buffered and re-arm enif_select on EAGAIN.
-    {:noreply, consume_stderr(state)}
+  def handle_info({:expire_waiter, ref}, state) do
+    case Map.pop(state.awaiting_exit, ref) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {_expired, waiters} ->
+        Process.demonitor(ref, [:flush])
+        {:noreply, %{state | awaiting_exit: waiters}}
+    end
   end
 
   # Resumption of a drain pass that hit @stderr_drain_chunks. MUST stay above
@@ -698,6 +759,14 @@ defmodule NetRunner.Process do
 
   # read/2 and read_batch/3: read now, or park on EAGAIN with `ctx` so the
   # readiness path resumes the same kind of read (see read_once/2).
+  defp serve_read(
+         %{status: :exited, stderr_mode: :consume, pty_mode: false} = state,
+         :stderr,
+         _ctx,
+         _from
+       ),
+       do: {:reply, :eof, state}
+
   defp serve_read(state, pipe_name, ctx, from) do
     case get_pipe(state, pipe_name) do
       nil ->
@@ -1010,28 +1079,6 @@ defmodule NetRunner.Process do
     %{state | operations: Operations.update_context(state.operations, ref, rest)}
   end
 
-  defp kick_stderr_read(state) do
-    if state.stderr do
-      # Do an initial read to get enif_select registered. If data is
-      # immediately available, hand it to handle_info/2 so the GenServer
-      # buffers it (can't update state from init/1 without reshaping it).
-      case Pipe.read(state.stderr, @default_read_size) do
-        {:ok, data} ->
-          send(self(), {:stderr_data, data})
-
-        :eof ->
-          :ok
-
-        {:error, :eagain} ->
-          # enif_select registered, we'll get :ready_input
-          :ok
-
-        {:error, _} ->
-          :ok
-      end
-    end
-  end
-
   # Appends `data` to the retained stderr tail, keeping only the most-recent
   # `cap` bytes. A cap of 0 retains nothing (drain-and-drop); the pipe is
   # still drained so the child never blocks. All bytes are still counted in
@@ -1121,6 +1168,44 @@ defmodule NetRunner.Process do
 
   defp commit_stderr(state, tail, bytes) do
     %{state | stderr_tail: tail, stats: Stats.record_read_stderr(state.stats, bytes)}
+  end
+
+  # Unlike the live drain's per-turn budget, the exit cutoff counts bytes
+  # and never grows. A writer that inherited the fd cannot prolong the pass
+  # by refilling the pipe between reads. Leave :disabled pipes to readers.
+  defp finalize_stderr(%{stderr_mode: :consume, stderr: %Pipe{} = pipe} = state) do
+    remaining =
+      case Nif.nif_pipe_readable_bytes(pipe.resource) do
+        {:ok, bytes} ->
+          bytes
+
+        {:error, reason} ->
+          # A sandbox may refuse FIONREAD even though read works. Keep the
+          # real exit status; make a bounded best effort rather than waiting
+          # for EOF or silently treating the failed snapshot as an empty pipe.
+          Logger.warning("[NetRunner] could not snapshot stderr at exit: #{inspect(reason)}")
+          1_048_576
+      end
+
+    state = drain_stderr_snapshot(state, remaining)
+    Pipe.close(pipe)
+    %{state | stderr: nil}
+  end
+
+  defp finalize_stderr(state), do: state
+
+  defp drain_stderr_snapshot(state, 0), do: state
+
+  defp drain_stderr_snapshot(state, remaining) do
+    case Pipe.read(state.stderr, min(@default_read_size, remaining)) do
+      {:ok, data} ->
+        bytes = byte_size(data)
+        tail = append_stderr_tail(state.stderr_tail, state.stderr_tail_bytes, data)
+        drain_stderr_snapshot(commit_stderr(state, tail, bytes), remaining - bytes)
+
+      _terminal ->
+        state
+    end
   end
 
   # `:ok` only when the whole frame reached the shepherd's socket buffer.
@@ -1316,23 +1401,21 @@ defmodule NetRunner.Process do
     # was reaped, and any later probe would race OS pid reuse.
     if state.watcher, do: NetRunner.Watcher.stand_down(state.watcher)
 
-    # Exit status now arrives over the UDS as soon as the shepherd sends it,
-    # which can be while the child's output is still sitting in the pipe. Serve
-    # parked readers from that buffer first — the child's write ends are closed
-    # by now, so a read returns the remaining bytes and then :eof rather than
-    # EAGAIN. Failing them outright here would silently truncate a stream.
-    # The :consume drain is select-driven too, so it gets the same pass: the
-    # retained tail must be final before await_exit/2 replies (issue #22).
+    # Service parked readers before the internal stderr drain. The child's
+    # own writes precede the exit frame, but an inherited writer can keep the
+    # pipe open and write more, so EOF need not be forthcoming.
     state =
       state
       |> Map.put(:stats, stats)
       |> retry_reads_for({:read, :stdout})
       |> retry_reads_for({:read, :stderr})
-      |> maybe_consume_stderr()
+      |> finalize_stderr()
       |> close_pidfd()
 
     # Reply to all awaiting callers
-    Enum.each(state.awaiting_exit, fn from ->
+    Enum.each(state.awaiting_exit, fn {ref, {from, timer}} ->
+      Process.demonitor(ref, [:flush])
+      cancel_waiter_timer(timer)
       GenServer.reply(from, {:ok, exit_status})
     end)
 
@@ -1344,7 +1427,7 @@ defmodule NetRunner.Process do
       state
       | exit_status: exit_status,
         status: :exited,
-        awaiting_exit: [],
+        awaiting_exit: %{},
         operations: %Operations{}
     }
   end

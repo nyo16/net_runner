@@ -21,7 +21,8 @@ defmodule NetRunner.Process.State do
     # status is delivered so it can never signal a reused OS pid.
     :watcher,
     operations: %Operations{},
-    awaiting_exit: [],
+    # One monitor per parked exit call, plus a cleanup timer for finite waits.
+    awaiting_exit: %{},
     stderr_mode: :consume,
     # Bounded tail of consumed stderr: only the most-recent
     # `stderr_tail_bytes` bytes are retained (the rest is drained and
@@ -75,7 +76,7 @@ defmodule NetRunner.Process.State do
           owner_ref: reference() | nil,
           watcher: pid() | nil,
           operations: Operations.t(),
-          awaiting_exit: [GenServer.from()],
+          awaiting_exit: %{reference() => {GenServer.from(), reference() | nil}},
           stderr_mode: :consume | :disabled,
           stderr_tail: {:queue.queue(binary()), non_neg_integer()},
           stderr_tail_bytes: non_neg_integer(),
