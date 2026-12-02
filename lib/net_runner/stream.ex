@@ -111,7 +111,12 @@ defmodule NetRunner.Stream do
   end
 
   defp finish_reading(pid, state, writer, eof_grace) do
-    InputWriter.reap(writer, if(state == :done, do: :done, else: :halted))
+    # Only a consumer that traps exits gets this far after its input failed;
+    # the writer's link has already taken any other consumer down.
+    with {:error, reason} <-
+           InputWriter.reap(writer, if(state == :done, do: :done, else: :halted)) do
+      raise NetRunner.Error, reason: reason
+    end
   after
     cleanup_process(pid, if(state == :done, do: :eof, else: :halted), eof_grace)
   end
