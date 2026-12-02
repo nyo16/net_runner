@@ -22,7 +22,7 @@ gantt
     cgroup Support                   :done, p4, after p3, 2d
     section Phase 5
     Daemon Mode                      :done, p5, after p4, 1d
-    Stats & Telemetry                :done, p5b, after p4, 1d
+    Stats                            :done, p5b, after p4, 1d
     section Phase 6
     Docs & Polish                    :done, p6, after p5, 2d
 ```
