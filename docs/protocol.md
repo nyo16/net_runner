@@ -198,11 +198,12 @@ The shepherd watches the UDS with `poll()`:
   through its self-pipe
 - The shepherd also polls its fd-3 port channel (the BEAM writes only the
   token there and later bytes are discarded): EOF, an error, `POLLHUP` or
-  `POLLNVAL` means the port was closed, and tears down like a UDS hangup. This
-  is the only trigger when the BEAM closes the Port but leaves the UDS open
+  `POLLNVAL` means the port was closed. If the UDS remains open, dispatch
+  its already queued controls (at most 64 KiB) without waiting for new bytes,
+  then tear down. The final partial command, if any, is discarded.
 - Triggers `kill_child()`: SIGTERM to the group → wait for the leader's exit
   without reaping it (`WNOWAIT`) up to `--kill-timeout` → **always** SIGKILL
-  the group (direct-pid fallback) → reap → cgroup cleanup
+  the group **and** its unreaped leader → reap → cgroup cleanup
 - Sends `MSG_CHILD_EXITED` with the reaped status when the UDS is still
   usable (the signal path), then exits
 

@@ -156,6 +156,26 @@ defmodule NetRunner.ShepherdHardeningTest do
 
       eventually(fn -> not os_pid_alive?(os_pid) end, 1_500)
     end
+
+    test "port EOF honours a queued kill beyond the first command buffer" do
+      {:ok, pid} = Proc.start("sleep", ["100"], kill_timeout: 200)
+      on_exit(fn -> Proc.stop(pid) end)
+      %{uds_socket: socket, shepherd_port: port, os_pid: os_pid} = :sys.get_state(pid)
+      shepherd = to_string(parent_pid!(os_pid))
+      {_, 0} = System.cmd("kill", ["-STOP", shepherd])
+
+      try do
+        # Queue harmless CLOSE_STDIN frames, then SIGKILL. Without the port-EOF
+        # drain only one buffer is dispatched and the TERM ladder returns 143.
+        :ok = :socket.send(socket, [:binary.copy(<<2>>, 256), <<1, 9>>])
+        Port.close(port)
+      after
+        System.cmd("kill", ["-CONT", shepherd])
+      end
+
+      assert {:ok, 137} = Proc.await_exit(pid, 3_000)
+      eventually(fn -> not os_pid_alive?(os_pid) end)
+    end
   end
 
   describe "H4: termination signals to the shepherd run the teardown ladder" do

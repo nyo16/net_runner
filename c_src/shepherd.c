@@ -857,15 +857,14 @@ static void signal_group(pid_t child_pid, int sig) {
 /* Teardown signal: the group AND, if it left it, the leader. A leader that
  * moved itself into another group (setpgid(0, other)) is not reached by
  * kill(-pid) while its original group still has members, and signal_group's
- * fallback only fires on an empty group. The leader is signalled directly
- * only when it is no longer in its own group: one still in it already got
- * the group signal, and a second, separate SIGTERM makes some programs
- * (e.g. Go controller-runtime) skip their graceful shutdown. getpgid runs
- * after the group kill, so a leader in the group at that moment was
- * reached. child_pid is our unreaped child, so no recycled pid is hit. */
+ * fallback only fires on an empty group. For SIGTERM avoid a duplicate
+ * graceful-shutdown request. Group membership can change between kill and
+ * getpgid, so the final SIGKILL must address the leader unconditionally.
+ * Its pid cannot be reused: the shepherd has not reaped it. */
 static void signal_group_and_leader(pid_t child_pid, int sig) {
     (void)kill(-child_pid, sig);
-    if (getpgid(child_pid) != child_pid) (void)kill(child_pid, sig);
+    if (sig == SIGKILL || getpgid(child_pid) != child_pid)
+        (void)kill(child_pid, sig);
 }
 
 /* Reap child_pid after it was sent SIGKILL. Bounded — a child wedged in
@@ -995,16 +994,23 @@ struct command_buffer {
     size_t used;
 };
 
-/*
- * Read and dispatch BEAM commands. With hangup set (POLLHUP/POLLERR), keep
- * reading until EOF so commands the BEAM queued before closing — typically
- * CMD_KILL SIGKILL — are honoured before the teardown ladder runs. Returns
- * 1 while the BEAM is connected, 0 once it is gone.
- */
+/* The port may close while the UDS remains writable. Snapshot its backlog
+ * and cap work at 64 KiB so a live sender cannot postpone teardown. On a
+ * platform without a queue length, the nonblocking read still stops at EAGAIN. */
+static size_t shutdown_command_budget(int fd) {
+    const int limit = 64 * 1024;
+    int queued;
+    if (ioctl(fd, FIONREAD, &queued) != 0 || queued < 0 || queued > limit) return (size_t)limit;
+    return (size_t)queued;
+}
+
+/* Consume at most budget bytes, without waiting for missing frame bytes.
+ * Returns 0 on EOF/error; ordinary readiness gets one buffer per poll. */
 static int read_commands(int uds_fd, pid_t child_pid, int *stdin_w,
-                         struct command_buffer *cb, int hangup) {
-    for (;;) {
-        ssize_t n = read(uds_fd, cb->data + cb->used, sizeof(cb->data) - cb->used);
+                         struct command_buffer *cb, size_t budget) {
+    while (budget > 0) {
+        size_t space = sizeof(cb->data) - cb->used;
+        ssize_t n = read(uds_fd, cb->data + cb->used, space < budget ? space : budget);
         if (n > 0) {
             cb->used += (size_t)n;
             size_t consumed = handle_commands(child_pid, stdin_w, cb->data,
@@ -1013,15 +1019,16 @@ static int read_commands(int uds_fd, pid_t child_pid, int *stdin_w,
                 memmove(cb->data, cb->data + consumed, cb->used - consumed);
             }
             cb->used -= consumed;
-            if (!hangup) return 1;
+            budget -= (size_t)n;
             continue;
         }
         if (n == 0) return 0; /* BEAM closed the socket */
         if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return !hangup;
-        if (!hangup) ERROR_LOG("read(uds) failed: %s", strerror(errno));
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 1;
+        ERROR_LOG("read(uds) failed: %s", strerror(errno));
         return 0;
     }
+    return 1;
 }
 
 /* The leader exited on its own: sweep what is left of its process group
@@ -1110,7 +1117,11 @@ static int event_loop(int uds_fd, pid_t child_pid, int *stdin_w, int port_fd) {
         }
         if (ur & (POLLIN | POLLHUP | POLLERR)) {
             int hangup = (ur & (POLLHUP | POLLERR)) != 0;
-            if (!read_commands(uds_fd, child_pid, stdin_w, &cb, hangup)) {
+            /* On a real hangup no more input can arrive: preserve all complete
+             * frames queued before EOF, including a last CMD_KILL. */
+            size_t budget = (ur & POLLHUP) ? SIZE_MAX :
+                            (hangup ? shutdown_command_budget(uds_fd) : sizeof(cb.data));
+            if (!read_commands(uds_fd, child_pid, stdin_w, &cb, budget) || hangup) {
                 DEBUG_LOG("BEAM connection lost, killing child %d", child_pid);
                 return teardown(uds_fd, child_pid, 1);
             }
@@ -1118,6 +1129,8 @@ static int event_loop(int uds_fd, pid_t child_pid, int *stdin_w, int port_fd) {
 
         if (nfds == 3 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
             if ((fds[2].revents & POLLNVAL) || !port_channel_open(port_fd)) {
+                (void)read_commands(uds_fd, child_pid, stdin_w, &cb,
+                                    shutdown_command_budget(uds_fd));
                 DEBUG_LOG("BEAM port closed, killing child %d", child_pid);
                 return teardown(uds_fd, child_pid, 1);
             }
@@ -1354,8 +1367,10 @@ static int install_signal_handlers(void) {
         perror("pipe");
         return -1;
     }
-    set_nonblocking(signal_pipe[0]);
-    set_nonblocking(signal_pipe[1]);
+    if (set_nonblocking(signal_pipe[0]) != 0 || set_nonblocking(signal_pipe[1]) != 0) {
+        perror("nonblocking signal pipe");
+        return -1;
+    }
 
     /* A launcher that blocked SIGCHLD would leave the event loop deaf to
      * the child's exit. */

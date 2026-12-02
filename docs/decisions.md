@@ -303,10 +303,11 @@ group.
 
 **Decision**: Every exit path observes the leader's exit with
 `waitid(P_PID, pid, …, WEXITED | WNOWAIT)` — which leaves it a zombie — then
-`kill(-pid, SIGKILL)` (direct-pid fallback), then reaps, then runs
-`cgroup_cleanup`, and only then sends `MSG_CHILD_EXITED` with the leader's
-real status. The teardown ladder always ends in that SIGKILL; a leader that
-exits on its own gets the sweep immediately, with no grace period.
+`kill(-pid, SIGKILL)`, then reaps, then runs `cgroup_cleanup`, and only
+then sends `MSG_CHILD_EXITED` with the leader's real status. The teardown
+ladder also SIGKILLs the unreaped leader directly: it may change groups
+concurrently. Graceful TERM is not sent twice to a leader still in its group.
+A leader that exits on its own gets the sweep immediately, with no grace period.
 
 **Consequences**:
 - (+) "Zero orphans" holds without cgroups, on Linux and macOS.
