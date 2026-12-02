@@ -6,6 +6,12 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-02
+
+**1.7.0 was tagged but never published to Hex**, so this is the first Hex
+release since 1.6.0 and also carries everything listed under 1.7.0 below,
+including its breaking changes.
+
 Native hardening of spawn, I/O and teardown (plan in #38; #39–#44). The
 shepherd wire protocol gained a frame; the shepherd and the library always
 ship together, so there is nothing to migrate.
