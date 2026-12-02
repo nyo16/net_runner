@@ -14,14 +14,15 @@
  *   CMD_KILL         [0x01] [signal_number: 1 byte]
  *   CMD_CLOSE_STDIN  [0x02] (no payload)
  *   CMD_SET_WINSIZE  [0x03] [rows: 2 bytes] [cols: 2 bytes] (big-endian)
+ *   CMD_HANDOFF_ACK  [0x04] (handshake only)
  *
  * Direction: Shepherd -> BEAM
  *   MSG_CHILD_STARTED [0x80] [pid: 4 bytes, big-endian]
  *   MSG_CHILD_EXITED  [0x81] [status: 4 bytes, big-endian]
  *   MSG_ERROR         [0x82] [length: 2 bytes, big-endian] [message: N bytes]
  *
- * Hand-off order: SCM_RIGHTS fds, then MSG_CHILD_STARTED; the child execs
- * only after both were sent. The SCM_RIGHTS message carries
+ * Hand-off order: SCM_RIGHTS fds, MSG_CHILD_STARTED, then CMD_HANDOFF_ACK
+ * from the BEAM after adoption; only the ACK permits exec. SCM_RIGHTS carries
  * [stdin_w, stdout_r, stderr_r] (pipe mode) or [master] (PTY mode),
  * followed on Linux by a pidfd for the child when pidfd_open succeeded.
  * An unknown command opcode makes the shepherd ignore all further command
@@ -36,6 +37,7 @@
 #define CMD_KILL          0x01
 #define CMD_CLOSE_STDIN   0x02
 #define CMD_SET_WINSIZE   0x03  /* payload: rows(2) + cols(2) big-endian */
+#define CMD_HANDOFF_ACK   0x04
 
 /* Shepherd -> BEAM messages */
 #define MSG_CHILD_STARTED 0x80

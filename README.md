@@ -587,7 +587,7 @@ BEAM Process (NetRunner.Process GenServer)
     |     |-- fork() → child (own process group, clean signal state,
     |     |            parked on an exec gate)
     |     |-- Passes pipe FDs (+ a pidfd on Linux) to BEAM via UDS + SCM_RIGHTS,
-    |     |   reports the pid, then releases the gate → execvp
+    |     |   reports the pid and waits for BEAM's adoption ACK before exec
     |     |-- poll() loop: watches UDS + port channel (fd 3) + signal pipe
     |     |     (SIGCHLD, SIGTERM/INT/HUP/QUIT)
     |     |-- BEAM dies (UDS POLLHUP, or fd-3 EOF/HUP) or shepherd is told to stop
@@ -666,7 +666,8 @@ I/O after that is limited by the pipe, not by NetRunner. Reads are sized at
 exactly one pipe buffer (65 536 bytes); see ADR-9 in
 [Decisions](docs/decisions.md) before changing that constant.
 
-Every NIF call is a bounded, non-blocking syscall on a normal scheduler.
+Pipe reads and writes use bounded, non-blocking calls on normal schedulers.
+Creating the private socket directory runs on a dirty I/O scheduler.
 Readiness comes from `enif_select`, integrated with BEAM's epoll/kqueue, so an
 idle process costs nothing. NetRunner used to run these calls on dirty IO
 schedulers; each call then paid a scheduler handoff, which on a machine whose

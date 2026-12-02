@@ -1,16 +1,12 @@
 /*
  * net_runner_nif.c - NIF for async I/O on raw file descriptors
  *
- * Every function here runs on a NORMAL scheduler, deliberately. nif_create_fd
- * puts each fd in O_NONBLOCK and rejects anything that is not a pipe, socket,
- * character device (a PTY master) or Linux pidfd (only ever signalled via
- * nif_pidfd_send_signal; read/write on it fail with EINVAL at once), so every
- * syscall in this file is bounded: read/write cannot wait, and
- * kill/dup/fcntl/close never could.
- * Readiness is delivered by enif_select through BEAM's own epoll/kqueue loop,
- * so there is nothing here to block on.
+ * Pipe I/O and the SCM_RIGHTS receive run on NORMAL schedulers. Acquisition
+ * checks fd types, sets O_NONBLOCK on the child's descriptors and uses
+ * MSG_DONTWAIT for recvmsg. Readiness comes from enif_select; no scheduler
+ * waits for a pipe or for the shepherd. Filesystem mkdir is dirty I/O.
  *
- * Do NOT reintroduce ERL_NIF_DIRTY_JOB_IO_BOUND. A dirty-scheduler handoff
+ * Do NOT move the hot pipe path to dirty I/O. A dirty-scheduler handoff
  * measured ~0.5-10 ms on a busy host (30 spinning scheduler threads on 10
  * cores must wait for an OS timeslice) against ~30 ns for a plain
  * normal-scheduler NIF call, and a streamed chunk pays two hops — one
@@ -29,7 +25,9 @@
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -49,6 +47,7 @@ typedef struct {
     ErlNifPid owner;
     ErlNifMonitor monitor;
     int monitor_active;
+    int selected; /* ever registered: even a fired one-shot needs SELECT_STOP */
 } io_resource_t;
 
 static ErlNifResourceType *io_resource_type = NULL;
@@ -57,9 +56,6 @@ static ErlNifResourceType *io_resource_type = NULL;
 static void io_resource_dtor(ErlNifEnv *env, void *obj) {
     (void)env;
     io_resource_t *res = (io_resource_t *)obj;
-    /* Normal-path safety net: a resource dropped without nif_close still
-     * releases its fd here. create_fd failure paths neutralise fd/closed
-     * before release, so this never double-closes a caller-owned fd. */
     if (res->lock) {
         enif_mutex_lock(res->lock);
     }
@@ -114,7 +110,8 @@ static void io_resource_down(ErlNifEnv *env, void *obj, ErlNifPid *pid,
     if (fd_to_stop >= 0) {
         /* Hand fd off to the stop callback — it will close it after any
          * in-flight enif_select completes. */
-        if (enif_select(env, (ErlNifEvent)fd_to_stop, ERL_NIF_SELECT_STOP,
+        if (!res->selected ||
+            enif_select(env, (ErlNifEvent)fd_to_stop, ERL_NIF_SELECT_STOP,
                         obj, NULL, enif_make_atom(env, "undefined")) < 0) {
             /* No stop callback will run and there is no caller to report to,
              * so close directly rather than leak the fd for the lifetime of
@@ -142,6 +139,14 @@ static ERL_NIF_TERM atom_false;
 
 #define MAKE_ATOM(env, name) enif_make_atom(env, name)
 
+/* Caller holds res->lock. Before the first successful registration (e.g.
+ * an abandoned handoff), closing this fd requires no poller callback. */
+static int select_locked(ErlNifEnv *env, io_resource_t *res, enum ErlNifSelectFlags mode) {
+    int rc = enif_select(env, (ErlNifEvent)res->fd, mode, res, NULL, atom_undefined);
+    if (rc >= 0) res->selected = 1;
+    return rc;
+}
+
 /* Map errno to atom string (subset relevant to pipe I/O) */
 static const char *errno_to_atom(int err) {
     switch (err) {
@@ -164,14 +169,16 @@ static const char *errno_to_atom(int err) {
     }
 }
 
-/* 1 if fd is a pidfd (Linux): pidfd_send_signal with signal 0 only checks
- * the target, and fails with EBADF/EINVAL for anything that is not a
- * pidfd. EPERM is NOT accepted: a seccomp/LSM policy that returns EPERM for
- * pidfd_send_signal would otherwise let every fd type through this gate. */
-static int is_pidfd(int fd) {
+/* 1: usable pidfd; 0: wrong type; -1: Linux signal probe unavailable.
+ * Never accept EPERM as evidence that an arbitrary fd is a pidfd. */
+static int probe_pidfd(int fd) {
 #if defined(__linux__) && defined(SYS_pidfd_send_signal)
     if (syscall(SYS_pidfd_send_signal, fd, 0, NULL, 0) == 0) return 1;
+    if (errno == ENOSYS || errno == EPERM || errno == EACCES) return -1;
     return errno == ESRCH;
+#elif defined(__linux__)
+    (void)fd;
+    return -1;
 #else
     (void)fd;
     return 0;
@@ -197,107 +204,210 @@ static void consume_bytes_timeslice(ErlNifEnv *env, size_t n) {
 
 /* ---- NIF Functions ---- */
 
-/*
- * create_fd(fd_int, owner_pid) -> {:ok, resource} | {:error, reason}
- *
- * Wraps a raw FD integer into a NIF resource with owner monitoring.
- * Sets the FD to non-blocking mode.
- */
-static ERL_NIF_TERM nif_create_fd(ErlNifEnv *env, int argc,
-                                  const ERL_NIF_TERM argv[]) {
-    ASSERT_ARGC(env, argc, 2);
+static ERL_NIF_TERM fd_error(ErlNifEnv *env, const char *reason) {
+    return enif_make_tuple2(env, atom_error, MAKE_ATOM(env, reason));
+}
 
-    int fd;
-    if (!enif_get_int(env, argv[0], &fd)) {
-        return enif_make_badarg(env);
+/* No fd is installed until all fallible steps have succeeded. The calling
+ * process is the owner and cannot finish exiting during this normal NIF. */
+static io_resource_t *prepare_resource(ErlNifEnv *env, const ErlNifPid *owner) {
+    io_resource_t *res = enif_alloc_resource(io_resource_type, sizeof(*res));
+    if (!res) return NULL;
+    res->fd = -1;
+    res->closed = 0;
+    res->owner = *owner;
+    res->monitor_active = 0;
+    res->selected = 0;
+    res->lock = enif_mutex_create("io_resource");
+    if (!res->lock ||
+        enif_monitor_process(env, res, &res->owner, &res->monitor) != 0) {
+        enif_release_resource(res);
+        return NULL;
+    }
+    res->monitor_active = 1;
+    return res;
+}
+
+static ERL_NIF_TERM publish_fd(ErlNifEnv *env, io_resource_t *res, int fd) {
+    res->fd = fd;
+    ERL_NIF_TERM term = enif_make_resource(env, res);
+    enif_release_resource(res);
+    return term;
+}
+
+/* The authenticated socket is still private to its controlling process. The
+ * only operation on OTP's borrowed descriptor is an atomic CLOEXEC dup.
+ * We never close it, change its flags or take over its select registration. */
+static ERL_NIF_TERM nif_handoff_receiver(ErlNifEnv *env, int argc,
+                                         const ERL_NIF_TERM argv[]) {
+    ASSERT_ARGC(env, argc, 1);
+    int borrowed;
+    if (!enif_get_int(env, argv[0], &borrowed)) return enif_make_badarg(env);
+    int fd = fcntl(borrowed, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return fd_error(env, errno_to_atom(errno));
+    int type, flags = fcntl(fd, F_GETFL);
+    socklen_t len = sizeof(type);
+    if (flags < 0 || !(flags & O_NONBLOCK) ||
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) != 0 || type != SOCK_STREAM) {
+        close(fd);
+        return fd_error(env, "invalid_socket");
+    }
+    ErlNifPid owner;
+    enif_self(env, &owner);
+    io_resource_t *res = prepare_resource(env, &owner);
+    if (!res) {
+        close(fd);
+        return fd_error(env, "alloc_failed");
+    }
+    return enif_make_tuple2(env, atom_ok, publish_fd(env, res, fd));
+}
+
+static const char *configure_received_fd(int *slot, int pidfd) {
+    int fd = *slot;
+    /* O_NONBLOCK alone cannot keep a regular file from blocking a scheduler. */
+    struct stat st;
+    if (fstat(fd, &st) < 0) return "invalid_fd";
+    int io_type = S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISCHR(st.st_mode);
+    if (pidfd) {
+        int usable = io_type ? 0 : probe_pidfd(fd);
+        if (usable == 0) return "unsupported_fd_type";
+        if (usable < 0) {
+            /* pidfd_open may be allowed but pidfd_send_signal denied. Keep
+             * the existing no-pidfd fallback without ever exposing this fd. */
+            close(fd);
+            *slot = -1;
+            return NULL;
+        }
+    } else if (!io_type) {
+        return "unsupported_fd_type";
+    }
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || (!(flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0))
+        return "fcntl_failed";
+
+    /* MSG_CMSG_CLOEXEC where available; the PTY duplicate is atomic too. */
+    flags = fcntl(fd, F_GETFD);
+    if (flags < 0 || (!(flags & FD_CLOEXEC) && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0))
+        return "fcntl_failed";
+    return NULL;
+}
+
+/* From recvmsg until publish_fd, this stack owns every installed right.
+ * Always collect them all (including a truncated/rejected message) before
+ * returning errors. The kernel discards rights that did not fit. */
+#define MAX_HANDOFF_FDS 4
+static ERL_NIF_TERM adopt_rights(ErlNifEnv *env, struct msghdr *msg, int byte,
+                                 int pty) {
+    int fds[MAX_HANDOFF_FDS] = {-1, -1, -1, -1};
+    io_resource_t *resources[MAX_HANDOFF_FDS] = {NULL};
+    int count = 0;
+    int invalid = msg->msg_flags & MSG_CTRUNC;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
+        if (c->cmsg_len < CMSG_LEN(0)) {
+            invalid = 1;
+            break;
+        }
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+        /* Some systems preserve the original cmsg_len on truncation. Only
+         * inspect the portion that fit in our aligned control buffer. */
+        unsigned char *data = (unsigned char *)CMSG_DATA(c);
+        unsigned char *end = (unsigned char *)msg->msg_control + msg->msg_controllen;
+        if (data > end) {
+            invalid = 1;
+            break;
+        }
+        size_t bytes = c->cmsg_len - CMSG_LEN(0);
+        if (bytes > (size_t)(end - data)) {
+            bytes = (size_t)(end - data);
+            invalid = 1;
+        }
+        for (size_t pos = 0; pos + sizeof(int) <= bytes; pos += sizeof(int)) {
+            int fd;
+            memcpy(&fd, data + pos, sizeof(fd));
+            if (count < MAX_HANDOFF_FDS) fds[count++] = fd;
+            else {
+                close(fd);
+                invalid = 1;
+            }
+        }
+    }
+    if (!invalid && count == 0 && byte == MSG_ERROR)
+        return MAKE_ATOM(env, "shepherd_error");
+
+    const char *error = "invalid_fd_message";
+    int base = pty ? 1 : 3;
+    if (invalid || byte != 0 || (count != base && count != base + 1)) goto fail;
+    if (pty) {
+        /* Reorder into [stdin, stdout, stderr (absent), optional pidfd].
+         * Independent resource lifetimes require independent master fds. */
+        fds[3] = fds[1];
+        fds[1] = fds[0];
+        fds[0] = fcntl(fds[1], F_DUPFD_CLOEXEC, 0);
+        if (fds[0] < 0) {
+            error = errno_to_atom(errno);
+            goto fail;
+        }
     }
 
     ErlNifPid owner;
-    if (!enif_get_local_pid(env, argv[1], &owner)) {
+    enif_self(env, &owner);
+    for (int i = 0; i < MAX_HANDOFF_FDS; i++) {
+        if (fds[i] < 0) continue;
+        error = configure_received_fd(&fds[i], i == 3);
+        if (error) goto fail;
+        if (fds[i] < 0) continue; /* optional pidfd was unusable */
+        resources[i] = prepare_resource(env, &owner);
+        if (!resources[i]) {
+            error = "alloc_failed";
+            goto fail;
+        }
+    }
+
+    ERL_NIF_TERM terms[MAX_HANDOFF_FDS];
+    for (int i = 0; i < MAX_HANDOFF_FDS; i++)
+        terms[i] = resources[i] ? publish_fd(env, resources[i], fds[i]) : MAKE_ATOM(env, "nil");
+    return enif_make_tuple2(env, atom_ok, enif_make_tuple_from_array(env, terms, MAX_HANDOFF_FDS));
+
+fail:
+    for (int i = 0; i < MAX_HANDOFF_FDS; i++) {
+        if (fds[i] >= 0) close(fds[i]);
+        if (resources[i]) enif_release_resource(resources[i]);
+    }
+    return fd_error(env, error);
+}
+
+static ERL_NIF_TERM nif_receive_fds(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ASSERT_ARGC(env, argc, 2);
+    io_resource_t *res;
+    int pty = enif_is_identical(argv[1], atom_true);
+    if ((!pty && !enif_is_identical(argv[1], atom_false)) ||
+        !enif_get_resource(env, argv[0], io_resource_type, (void **)&res))
         return enif_make_badarg(env);
-    }
 
-    /* Enforce the non-blocking precondition this whole NIF depends on rather
-     * than trusting it: O_NONBLOCK is honoured by pipes, sockets and PTY
-     * masters, but a regular file ignores it and read() on one WOULD block a
-     * normal scheduler. */
-    struct stat st;
-    if (fstat(fd, &st) != 0) {
-        return enif_make_tuple2(env, atom_error,
-                                MAKE_ATOM(env, "invalid_fd"));
+    unsigned char byte;
+    struct iovec iov = {.iov_base = &byte, .iov_len = 1};
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(MAX_HANDOFF_FDS * sizeof(int))];
+    } control = {0};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes,
+                         .msg_controllen = sizeof(control.bytes)};
+    int flags = MSG_DONTWAIT;
+#ifdef MSG_CMSG_CLOEXEC
+    flags |= MSG_CMSG_CLOEXEC;
+#endif
+    enif_mutex_lock(res->lock);
+    ssize_t n = recvmsg(res->fd, &msg, flags);
+    int err = errno;
+    if (n < 0 && (err == EAGAIN || err == EWOULDBLOCK)) {
+        int rc = select_locked(env, res, ERL_NIF_SELECT_READ);
+        enif_mutex_unlock(res->lock);
+        return rc < 0 ? fd_error(env, "select_failed") : atom_eagain;
     }
-    if (!S_ISFIFO(st.st_mode) && !S_ISSOCK(st.st_mode) &&
-        !S_ISCHR(st.st_mode) && !is_pidfd(fd)) {
-        return enif_make_tuple2(env, atom_error,
-                                MAKE_ATOM(env, "unsupported_fd_type"));
-    }
-
-    /* Set non-blocking */
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags == -1) {
-        return enif_make_tuple2(env, atom_error,
-                                MAKE_ATOM(env, "invalid_fd"));
-    }
-    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1) {
-        return enif_make_tuple2(env, atom_error,
-                                MAKE_ATOM(env, "fcntl_failed"));
-    }
-
-    /* Close-on-exec: fds received via SCM_RIGHTS arrive without it (Linux
-     * passes MSG_CMSG_CLOEXEC, elsewhere this is the only place it is set),
-     * and every fork the VM performs (os:cmd, other ports) would otherwise
-     * inherit the child's pipe ends — a stray stdin write end keeps the
-     * child from ever seeing EOF. */
-    int fd_flags = fcntl(fd, F_GETFD, 0);
-    if (fd_flags == -1 || fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) == -1) {
-        return enif_make_tuple2(env, atom_error,
-                                MAKE_ATOM(env, "fcntl_failed"));
-    }
-
-    io_resource_t *res = enif_alloc_resource(io_resource_type,
-                                             sizeof(io_resource_t));
-    if (!res) {
-        return enif_make_tuple2(env, atom_error,
-                                MAKE_ATOM(env, "alloc_failed"));
-    }
-
-    res->fd = fd;
-    res->closed = 0;
-    res->lock = enif_mutex_create("io_resource");
-    res->owner = owner;
-    res->monitor_active = 0;
-
-    if (!res->lock) {
-        /* Mutex allocation failed. Contract: on ANY create_fd failure the
-         * caller retains ownership of the fd and closes it via nif_close_fd
-         * — so neutralise the resource before releasing it, or the dtor
-         * would close here AND the caller would close again, racing a
-         * recycled fd. */
-        res->fd = -1;
-        res->closed = 1;
-        enif_release_resource(res);
-        return enif_make_tuple2(env, atom_error,
-                                MAKE_ATOM(env, "mutex_failed"));
-    }
-
-    /* Monitor the owner process. This monitor is the only leak safety net the
-     * resource has: a resource with a live enif_select relation is never
-     * destructed, so without it a brutally-killed owner would leak the fd for
-     * the lifetime of the VM. Refuse to hand out a resource we cannot clean
-     * up. */
-    if (enif_monitor_process(env, res, &owner, &res->monitor) != 0) {
-        res->fd = -1; /* caller keeps ownership, see mutex_failed above */
-        res->closed = 1;
-        enif_release_resource(res);
-        return enif_make_tuple2(env, atom_error,
-                                MAKE_ATOM(env, "monitor_failed"));
-    }
-    res->monitor_active = 1;
-
-    ERL_NIF_TERM resource_term = enif_make_resource(env, res);
-    enif_release_resource(res);
-
-    return enif_make_tuple2(env, atom_ok, resource_term);
+    enif_mutex_unlock(res->lock);
+    if (n < 0) return fd_error(env, errno_to_atom(err));
+    if (n == 0 && !CMSG_FIRSTHDR(&msg)) return fd_error(env, "closed");
+    return adopt_rights(env, &msg, n == 0 ? -1 : byte, pty);
 }
 
 /*
@@ -397,9 +507,7 @@ static ERL_NIF_TERM nif_read(ErlNifEnv *env, int argc,
         return atom_eof;
     }
     if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) {
-        int sel_ret = enif_select(env, (ErlNifEvent)fd,
-                                  ERL_NIF_SELECT_READ, res, NULL,
-                                  atom_undefined);
+        int sel_ret = select_locked(env, res, ERL_NIF_SELECT_READ);
         enif_mutex_unlock(res->lock);
         if (!on_stack) enif_release_binary(&bin);
         if (sel_ret < 0) {
@@ -461,9 +569,7 @@ static ERL_NIF_TERM nif_write(ErlNifEnv *env, int argc,
      * but legal. Treat it like EAGAIN: register for write readiness and let
      * the caller re-arm via :ready_output, rather than spinning. */
     if (n == 0 || saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) {
-        int sel_ret = enif_select(env, (ErlNifEvent)fd,
-                                  ERL_NIF_SELECT_WRITE, res, NULL,
-                                  atom_undefined);
+        int sel_ret = select_locked(env, res, ERL_NIF_SELECT_WRITE);
         enif_mutex_unlock(res->lock);
         if (sel_ret < 0) {
             return enif_make_tuple2(env, atom_error,
@@ -510,6 +616,11 @@ static ERL_NIF_TERM nif_close(ErlNifEnv *env, int argc,
 
     enif_mutex_unlock(res->lock);
 
+    if (!res->selected) {
+        close(fd);
+        return atom_ok;
+    }
+
     /* Hand fd off to the stop callback — BEAM waits for any in-flight select
      * registration to drain before calling stop, which then close()s the fd.
      * Concurrent nif_read/nif_write serialize on res->lock; once they observe
@@ -526,58 +637,6 @@ static ERL_NIF_TERM nif_close(ErlNifEnv *env, int argc,
     }
 
     return atom_ok;
-}
-
-/*
- * nif_dup_fd(fd_int) -> {:ok, new_fd} | {:error, reason}
- *
- * Duplicates a raw FD. Used for PTY mode where the same master FD
- * needs separate NIF resources for read and write.
- */
-static ERL_NIF_TERM nif_dup_fd(ErlNifEnv *env, int argc,
-                               const ERL_NIF_TERM argv[]) {
-    ASSERT_ARGC(env, argc, 1);
-
-    int fd;
-    if (!enif_get_int(env, argv[0], &fd)) {
-        return enif_make_badarg(env);
-    }
-
-    /* CLOEXEC atomically: a plain dup() drops the flag, and any fork in the
-     * VM (os:cmd, another port) would inherit the PTY master. */
-    int new_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    if (new_fd < 0) {
-        return enif_make_tuple2(env, atom_error,
-                                MAKE_ATOM(env, errno_to_atom(errno)));
-    }
-
-    return enif_make_tuple2(env, atom_ok, enif_make_int(env, new_fd));
-}
-
-/*
- * nif_close_fd(fd_int) -> :ok | {:error, reason}
- *
- * Closes a raw FD that was never wrapped in an io_resource. Used on spawn
- * error paths to release FDs received via SCM_RIGHTS that would otherwise
- * leak for the lifetime of the VM.
- */
-static ERL_NIF_TERM nif_close_fd(ErlNifEnv *env, int argc,
-                                 const ERL_NIF_TERM argv[]) {
-    ASSERT_ARGC(env, argc, 1);
-
-    int fd;
-    if (!enif_get_int(env, argv[0], &fd) || fd < 0) {
-        return enif_make_badarg(env);
-    }
-
-    /* EINTR: POSIX leaves the fd state unspecified, but on Linux and macOS
-     * the descriptor is already freed. Reporting an error would invite the
-     * caller to close again and race whatever recycled the number. */
-    if (close(fd) == 0 || errno == EINTR) {
-        return atom_ok;
-    }
-    return enif_make_tuple2(env, atom_error,
-                            MAKE_ATOM(env, errno_to_atom(errno)));
 }
 
 /*
@@ -681,7 +740,7 @@ static ERL_NIF_TERM nif_kill_group(ErlNifEnv *env, int argc,
 /*
  * nif_pidfd_send_signal(resource, signal) -> :ok | {:error, reason}
  *
- * Signals the process a pidfd (wrapped by nif_create_fd) refers to. Unlike
+ * Signals the process referred to by an adopted pidfd. Unlike
  * kill(pid), this can never reach a recycled pid: once the process is
  * reaped the pidfd yields {:error, :esrch}. {:error, :enotsup} off Linux or
  * on kernels without pidfd_send_signal (< 5.1); {:error, :ebadf} after the
@@ -811,15 +870,12 @@ static int load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
 }
 
 static ErlNifFunc nif_funcs[] = {
-    /* Flags are 0 on purpose — see the file header. Every syscall reachable
-     * from here is bounded, so a dirty-scheduler hop would be pure latency. */
-    {"nif_create_fd", 2, nif_create_fd, 0},
+    {"nif_handoff_receiver", 1, nif_handoff_receiver, 0},
+    {"nif_receive_fds", 2, nif_receive_fds, 0},
     {"nif_read", 2, nif_read, 0},
     {"nif_write", 2, nif_write, 0},
     {"nif_close", 1, nif_close, 0},
-    {"nif_dup_fd", 1, nif_dup_fd, 0},
-    {"nif_close_fd", 1, nif_close_fd, 0},
-    {"nif_mkdir_private", 1, nif_mkdir_private, 0},
+    {"nif_mkdir_private", 1, nif_mkdir_private, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"nif_kill", 2, nif_kill, 0},
     {"nif_kill_group", 2, nif_kill_group, 0},
     {"nif_is_os_pid_alive", 1, nif_is_os_pid_alive, 0},

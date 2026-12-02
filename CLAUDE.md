@@ -26,7 +26,7 @@ NetRunner is a safe OS process execution library for Elixir with NIF-based backp
 
 **Elixir Layer** (`lib/`) — GenServer-based process management, stream API, daemon mode.
 
-**NIF Layer** (`c_src/net_runner_nif.c`) — Wraps FDs in NIF resources with `enif_select` for async I/O. All NIFs run on normal schedulers (flags 0; every syscall is bounded non-blocking — ADR-6). On EAGAIN, registers with BEAM's epoll/kqueue; the GenServer parks callers in an operations queue and retries when `{:select, _, _, :ready_input/:ready_output}` arrives.
+**NIF Layer** (`c_src/net_runner_nif.c`) — Receives FDs directly into monitored resources. Pipe I/O runs on normal schedulers; the private directory's `mkdir` runs on a dirty I/O scheduler (ADR-6). On EAGAIN, registers with BEAM's epoll/kqueue; the GenServer parks callers in an operations queue and retries when `{:select, _, _, :ready_input/:ready_output}` arrives.
 
 **Shepherd Layer** (`c_src/shepherd.c`) — Persistent C binary spawned per command via `Port.open`. Forks the child, passes pipe FDs to BEAM via SCM_RIGHTS over a UDS socket, then enters a `poll()` loop. Detects BEAM death via POLLHUP and escalates SIGTERM→SIGKILL on the child's process group.
 
@@ -43,8 +43,8 @@ NetRunner is a safe OS process execution library for Elixir with NIF-based backp
 2. `Port.open` (`:nouse_stdio`) launches shepherd with the UDS path as argv[1] and `--token-fd`; BEAM writes the token over fd 3
 3. Shepherd connects, checks that the listener's owner (the UDS peer) runs as its own effective uid (SO_PEERCRED / getpeereid, fail-closed), then echoes the token as the first frame (BEAM rejects unauthenticated connects)
 4. Shepherd forks the child, which blocks on the exec gate; shepherd sends pipe FDs (plus a Linux pidfd when `pidfd_open` succeeds) via SCM_RIGHTS, then `MSG_CHILD_STARTED(pid)`
-5. Shepherd writes `'G'` to the exec gate; only then does the child `execvp`
-6. GenServer wraps FDs (and pidfd) in NIF resources, registers with Watcher
+5. BEAM adopts all descriptors in the receiving NIF, including a local PTY duplicate when needed. After accepting the pid it sends `CMD_HANDOFF_ACK`.
+6. Only upon ACK does the shepherd write `'G'` to the exec gate; the child can then `execvp`. The GenServer registers with Watcher.
 
 ### Key Module Relationships
 
@@ -52,8 +52,8 @@ NetRunner is a safe OS process execution library for Elixir with NIF-based backp
 - `NetRunner.Process` — GenServer owning the OS process lifecycle
 - `NetRunner.Process.Exec` — spawn mechanics (UDS listener, Port, token auth, SCM_RIGHTS, Pipe creation)
 - `NetRunner.Process.Options` — spawn-option contract: key list, validation, env/cgroup normalisation, `default_kill_timeout/0`
-- `NetRunner.Nif` — NIF stubs (`nif_read`, `nif_write`, `nif_close`, `nif_create_fd`, `nif_kill`, `nif_kill_group`, `nif_pidfd_send_signal`, …)
-- `NetRunner.Process.Protocol` — shepherd wire format: frame constants, parser, command encoders, shepherd argv grammar, fd layout
+- `NetRunner.Nif` — NIF stubs (`nif_receive_fds`, `nif_read`, `nif_write`, `nif_close`, `nif_kill`, `nif_kill_group`, `nif_pidfd_send_signal`, …)
+- `NetRunner.Process.Protocol` — shepherd wire format: frame constants, parser, command encoders, shepherd argv grammar
 - `NetRunner.Process.Cgroup` — BEAM-side cgroup leaf removal when the shepherd dies without cleaning up
 - `NetRunner.Process.Pipe` — thin struct around a NIF FD resource
 - `NetRunner.Process.Operations` — pending operation queue (park on EAGAIN, retry on select)
@@ -68,7 +68,7 @@ NetRunner is a safe OS process execution library for Elixir with NIF-based backp
 
 ### Shepherd Protocol (`c_src/protocol.h`)
 
-BEAM→Shepherd: `CMD_KILL(signal)`, `CMD_CLOSE_STDIN`, `CMD_SET_WINSIZE(rows,cols)`
+BEAM→Shepherd: `CMD_HANDOFF_ACK` (startup only), `CMD_KILL(signal)`, `CMD_CLOSE_STDIN`, `CMD_SET_WINSIZE(rows,cols)`
 Shepherd→BEAM: `MSG_CHILD_STARTED(pid)`, `MSG_CHILD_EXITED(status)`, `MSG_ERROR(msg)`
 
 ## C Code
@@ -76,7 +76,7 @@ Shepherd→BEAM: `MSG_CHILD_STARTED(pid)`, `MSG_CHILD_EXITED(status)`, `MSG_ERRO
 - C99, compiled with `-Wall -Wextra -Wformat-security -Wvla -Wshadow`; `-Werror` is opt-in via `WERROR=1` (CI sets it)
 - Platform detection in Makefile: `-D_GNU_SOURCE` (Linux) or `-D_DARWIN_C_SOURCE` (macOS)
 - Two build artifacts in `$MIX_APP_PATH/priv` (`_build/<env>/lib/net_runner/priv`, what `:code.priv_dir(:net_runner)` resolves to): `shepherd` (executable) and `net_runner_nif.so` (shared lib). There is no top-level `priv/`
-- NIF functions run on normal schedulers (no dirty flags, ADR-6); every syscall they reach is bounded
+- Pipe and signal NIFs run on normal schedulers. Filesystem `mkdir` uses `ERL_NIF_DIRTY_JOB_IO_BOUND` (ADR-6).
 
 ## Conventions
 

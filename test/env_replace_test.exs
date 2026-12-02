@@ -3,6 +3,8 @@ defmodule NetRunner.EnvReplaceTest do
 
   import NetRunner.TestHelpers
 
+  alias NetRunner.Process.{Exec, Pipe, Protocol}
+
   @sh "/bin/sh"
 
   # The `+` form distinguishes an unset variable from an empty value.
@@ -102,6 +104,12 @@ defmodule NetRunner.EnvReplaceTest do
 
       true = Port.command(port, token)
       {:ok, connection} = :socket.accept(listener, 5_000)
+      {:ok, ^token} = :socket.recv(connection, 32, [], 5_000)
+      {:ok, pipes} = Exec.receive_fds(connection)
+      deadline = System.monotonic_time(:millisecond) + 5_000
+      {:ok, _pid} = Protocol.recv_child_started(connection, deadline)
+      :ok = :socket.send(connection, Protocol.handoff_ack())
+      for {_name, %Pipe{} = pipe} <- pipes, do: Pipe.close(pipe)
 
       assert_receive {^port, {:exit_status, 0}}, 5_000
       assert File.read!(result_path) == "absent"

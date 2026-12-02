@@ -48,9 +48,10 @@ sequenceDiagram
     S->>S: cgroup_setup (if requested)
     S->>B: sendmsg(SCM_RIGHTS: stdin_w, stdout_r, stderr_r [, pidfd])
     S->>B: MSG_CHILD_STARTED(pid)
+    B->>B: recvmsg directly into monitored NIF resources; accept pid
+    B->>S: CMD_HANDOFF_ACK
     S->>C: 'G' (release the gate)
     C->>C: execvp(command)
-    B->>B: NIF: create_fd(stdin), create_fd(stdout), create_fd(stderr) [, create_fd(pidfd)]
 
     loop I/O
         B->>B: NIF read/write on FDs (enif_select)
@@ -62,12 +63,12 @@ sequenceDiagram
     S->>S: exit(0)
 ```
 
-The command is exec'd only after the shepherd has sent the BEAM its fds and pid. On any
-shepherd-side failure before the `'G'` byte (cgroup setup, `sendmsg`, the
-`MSG_CHILD_STARTED` write) the shepherd closes the gate — the child
-`_exit(127)`s without exec — SIGKILLs and reaps it, and only then reports
-`MSG_ERROR`. A failed spawn therefore never ran the command, so retrying
-it cannot run it twice (ADR-15).
+The command cannot exec until the BEAM has adopted the descriptors, read the
+pid and acknowledged the handoff. If the receiver rejects the descriptors,
+exits or times out without acknowledging, the shepherd closes the gate, kills
+and reaps the parked child without running the command. Once the ACK is sent,
+loss of the caller's reply does not establish that the command never ran
+(ADR-15).
 
 The child also leads its own process group before the BEAM hears of it: in
 pipe mode both the child (`setpgid(0, 0)`) and the shepherd
@@ -188,9 +189,9 @@ All I/O goes through the NIF using `enif_select`, which integrates with the BEAM
 2. **Write**: NIF attempts `write(fd)`. Handles partial writes by retrying until `EAGAIN`, then parks.
 3. **Ready notification**: BEAM sends `{:select, resource, ref, :ready_input/:ready_output}` to the GenServer, which retries parked operations.
 
-All NIF functions run on **normal** schedulers. Every fd is set to `O_NONBLOCK`
-by `nif_create_fd`, so every syscall is bounded and a dirty-scheduler handoff
-would be pure overhead — see ADR-6 in `decisions.md` for the measurements.
+Pipe reads and writes run on **normal** schedulers. Native adoption configures
+the received I/O descriptors as nonblocking. The private socket directory's
+`mkdir` can wait for filesystem I/O and runs on a dirty I/O scheduler (ADR-6).
 `nif_read`/`nif_write` call `enif_consume_timeslice` in proportion to the bytes
 they moved.
 
@@ -249,7 +250,7 @@ When `pty: true` is passed:
   waits for the child's `'R'` byte after `setsid()` before reporting it
 - Single bidirectional master FD is sent via SCM_RIGHTS (followed by the
   pidfd on Linux)
-- BEAM dups the FD for independent stdin/stdout NIF resources
+- The receiving NIF duplicates the master before returning; stdin and stdout have independent monitored lifetimes
 - `set_window_size/3` sends `CMD_SET_WINSIZE` to shepherd, which calls `ioctl(TIOCSWINSZ)`
 
 ## Working Directory
@@ -330,6 +331,6 @@ once-per-VM deprecation warning until 2.0):
 
 Every NetRunner process is fully independent:
 - Each command gets its own shepherd process, pipe FDs, and GenServer
-- NIF functions run on the normal scheduler pool; no dirty-scheduler queue to contend for
+- Hot pipe I/O runs on normal schedulers without queuing for a dirty scheduler
 - `enif_select` integrates with BEAM's epoll/kqueue — handles thousands of concurrent FDs
 - No global lock, no shared process manager

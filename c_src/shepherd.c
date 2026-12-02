@@ -11,8 +11,8 @@
  *      exec gate
  *   4. Shepherd places the child in its cgroup (if requested), sends the
  *      child's FDs (plus a pidfd on Linux) via SCM_RIGHTS, sends
- *      MSG_CHILD_STARTED, and only then releases the gate: the command never
- *      runs before the BEAM holds its FDs
+ *      MSG_CHILD_STARTED, then waits for CMD_HANDOFF_ACK before releasing
+ *      the gate: the command never runs before the BEAM adopts its FDs
  *   5. Enters a poll() loop watching:
  *      - UDS for commands from BEAM (KILL, CLOSE_STDIN, SET_WINSIZE)
  *      - Signal pipe for SIGCHLD (child death) and termination signals
@@ -1721,10 +1721,45 @@ static int fork_child(struct spawn_state *s, struct child_plan *plan) {
     return pidfd;
 }
 
+/* A successful sendmsg is not a receipt. Give the BEAM one bounded wait
+ * to adopt the rights and accept the pid. Read exactly the commit byte;
+ * later commands can already be queued behind it. */
+static void await_handoff_ack(const struct spawn_state *s) {
+    const int timeout_ms = 10000;
+    int64_t deadline = monotonic_ms();
+    if (deadline >= 0) deadline += timeout_ms;
+    int spent = 0;
+    struct pollfd fds[] = {
+        {.fd = s->uds_fd, .events = POLLIN},
+        {.fd = signal_pipe[0], .events = POLLIN}
+    };
+    for (;;) {
+        check_terminated(s);
+        int ms = remaining_ms(deadline, timeout_ms, &spent);
+        if (ms <= 0) break;
+        int rc = poll(fds, 2, ms);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) break;
+        if (fds[1].revents) {
+            drain_signal_pipe();
+            check_terminated(s);
+        }
+        if (fds[0].revents) {
+            uint8_t byte;
+            ssize_t n = read(s->uds_fd, &byte, 1);
+            if (n == 1 && byte == CMD_HANDOFF_ACK) return;
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+                continue;
+            break;
+        }
+    }
+    fail_spawn(s, "FD handoff not acknowledged");
+}
+
 /*
  * Hand the parked child over: cgroup placement, FDs (+ pidfd), then
- * MSG_CHILD_STARTED, then the 'G' that lets it exec. A failure at any step
- * kills the child before it ever ran the command.
+ * MSG_CHILD_STARTED. Only CMD_HANDOFF_ACK authorises the 'G' gate release.
+ * Refusing or abandoning the descriptors must not run the command.
  */
 static void hand_off(struct spawn_state *s, int *fds, int nfds, int pidfd) {
     if (cgroup_setup(s->child_pid) != 0) fail_spawn(s, cgroup_errmsg);
@@ -1735,6 +1770,7 @@ static void hand_off(struct spawn_state *s, int *fds, int nfds, int pidfd) {
 
     if (send_child_started(s->uds_fd, s->child_pid) != 0) fail_spawn(s, NULL);
     s->started = 1;
+    await_handoff_ack(s);
 
     check_terminated(s);
     char go = 'G';

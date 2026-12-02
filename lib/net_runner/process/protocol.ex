@@ -11,6 +11,7 @@ defmodule NetRunner.Process.Protocol do
   #     CMD_KILL          [0x01] [signal_number: 1 byte]
   #     CMD_CLOSE_STDIN   [0x02] (no payload)
   #     CMD_SET_WINSIZE   [0x03] [rows: 2 bytes] [cols: 2 bytes] (big-endian)
+  #     CMD_HANDOFF_ACK   [0x04] (handshake only)
   #
   #   Direction: Shepherd -> BEAM
   #     MSG_CHILD_STARTED [0x80] [pid: 4 bytes, big-endian]
@@ -24,6 +25,7 @@ defmodule NetRunner.Process.Protocol do
   @cmd_kill 0x01
   @cmd_close_stdin 0x02
   @cmd_set_winsize 0x03
+  @cmd_handoff_ack 0x04
 
   # --- BEAM -> shepherd command encoders ---
 
@@ -43,6 +45,9 @@ defmodule NetRunner.Process.Protocol do
   def set_winsize(rows, cols) when rows in 0..65_535 and cols in 0..65_535 do
     <<@cmd_set_winsize, rows::big-16, cols::big-16>>
   end
+
+  @doc "Commits the handoff and permits the shepherd to open the exec gate."
+  def handoff_ack, do: <<@cmd_handoff_ack>>
 
   # --- shepherd -> BEAM frame parsing ---
 
@@ -73,90 +78,50 @@ defmodule NetRunner.Process.Protocol do
 
   def parse_uds_message(_partial), do: :incomplete
 
-  @doc """
-  Extracts MSG_CHILD_STARTED from `buffer` (the bytes that followed the
-  SCM_RIGHTS filler), reading more from the socket while the frame is
-  incomplete.
+  # recvmsg consumes exactly the SCM_RIGHTS filler. Every subsequent read
+  # is sized to the current frame and shares the handoff's absolute deadline.
+  @doc false
+  def recv_child_started(socket, deadline) do
+    case recv_exact(socket, 1, deadline) do
+      {:ok, <<@msg_child_started>>} ->
+        with {:ok, <<pid::big-32>>} <- recv_exact(socket, 4, deadline), do: {:ok, pid}
 
-  Returns `{:ok, os_pid, carry}`, where `carry` is whatever followed the
-  MSG_CHILD_STARTED frame. The UDS is a byte stream, so the shepherd's three
-  writes (the 1-byte SCM_RIGHTS filler, MSG_CHILD_STARTED and later
-  MSG_CHILD_EXITED) can coalesce into a single `recvmsg`. A child that exits
-  before the BEAM reads therefore delivers its exit status *inside* this
-  buffer; discarding the tail loses it permanently, and the caller gets a
-  synthetic 137 once the shepherd exits instead of the real status.
+      {:ok, <<@msg_child_exited>>} ->
+        with {:ok, <<status::big-32>>} <- recv_exact(socket, 4, deadline),
+             do: {:error, {:child_exited_immediately, status}}
 
-  The same stream can also split a frame: a partial prefix in `buffer` is
-  kept and completed, never discarded in favour of 5 fresh bytes (which
-  would misread the frame's tail as an opcode).
-  """
-  def extract_child_started(socket, buffer, timeout) do
-    case buffer do
-      <<@msg_child_started, pid::big-unsigned-32, rest::binary>> ->
-        {:ok, pid, rest}
+      {:ok, <<@msg_error>>} ->
+        recv_handoff_error(socket, deadline)
 
-      <<@msg_error, _::binary>> ->
-        complete_shepherd_error(socket, buffer, timeout)
+      {:ok, byte} ->
+        {:error, {:unexpected_message, byte}}
 
-      <<@msg_child_exited, status::big-unsigned-32, _::binary>> ->
-        {:error, {:child_exited_immediately, status}}
-
-      <<byte, _::binary>> when byte not in [@msg_child_started, @msg_child_exited] ->
-        {:error, {:unexpected_message, buffer}}
-
-      _incomplete ->
-        case :socket.recv(socket, 0, [], timeout) do
-          {:ok, more} -> extract_child_started(socket, buffer <> more, timeout)
-          {:error, reason} -> {:error, {:recv_failed, reason}}
-        end
+      {:error, _} = error ->
+        error
     end
   end
 
-  # A complete frame is returned without touching the socket; a split one is
-  # completed so the shepherd's diagnostic is delivered whole, not garbled.
-  defp complete_shepherd_error(socket, buffer, timeout) do
-    case recv_shepherd_error(socket, buffer, timeout) do
-      {:ok, msg} -> {:error, {:shepherd_error, msg}}
-      :no_error -> {:error, {:unexpected_message, buffer}}
+  @doc false
+  def recv_handoff_error(socket, deadline) do
+    with {:ok, <<size::big-16>>} <- recv_exact(socket, 2, deadline),
+         {:ok, msg} <- recv_exact(socket, size, deadline) do
+      {:error, {:shepherd_error, msg}}
     end
   end
 
-  @doc """
-  Completes an MSG_ERROR frame whose start is already in `buffer`.
+  defp recv_exact(_socket, 0, _deadline), do: {:ok, <<>>}
 
-  Every pre-`send_fds` shepherd failure ("cgroup setup failed", "fork
-  failed", ...) arrives as a bare MSG_ERROR frame in place of the expected
-  SCM_RIGHTS payload; this recovers the message even when the frame is split
-  across reads. Returns `{:ok, msg}`, or `:no_error` when `buffer` does not
-  start an MSG_ERROR frame (including a split frame whose remainder never
-  arrives).
-  """
-  def recv_shepherd_error(
-        _socket,
-        <<@msg_error, len::big-unsigned-16, msg::binary-size(len), _::binary>>,
-        _timeout
-      ) do
-    {:ok, msg}
-  end
+  defp recv_exact(socket, size, deadline) do
+    timeout = max(deadline - System.monotonic_time(:millisecond), 0)
 
-  def recv_shepherd_error(socket, <<@msg_error, _::binary>> = partial, timeout) do
-    case :socket.recv(socket, 0, [], timeout) do
-      {:ok, more} -> recv_shepherd_error(socket, partial <> more, timeout)
-      {:error, _reason} -> :no_error
+    case :socket.recv(socket, size, [], timeout) do
+      {:ok, _data} = ok -> ok
+      {:error, {reason, _partial}} -> {:error, {:recv_failed, reason}}
+      {:error, reason} -> {:error, {:recv_failed, reason}}
     end
   end
 
-  def recv_shepherd_error(_socket, _buffer, _timeout), do: :no_error
-
-  # --- BEAM -> shepherd process launch: argv and fd layout ---
-
-  @doc """
-  The SCM_RIGHTS fds that carry the child's I/O: 3 in pipe mode (stdin_w,
-  stdout_r, stderr_r), 1 in PTY mode (the master). On Linux a pidfd may
-  follow as one more, trailing fd.
-  """
-  def io_fd_count(true = _pty_mode), do: 1
-  def io_fd_count(false), do: 3
+  # --- BEAM -> shepherd process launch: argv ---
 
   @doc """
   Builds the shepherd's argv (after the executable) and the port

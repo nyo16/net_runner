@@ -33,8 +33,10 @@ Communication between the BEAM and the shepherd binary occurs over a Unix domain
    cgroup placement when `--cgroup-path` is set
 9. Shepherd sends the FDs via `SCM_RIGHTS` (1 message; the pidfd, when
    obtained, is the last fd)
-10. Shepherd sends `MSG_CHILD_STARTED` (can share the FD receive)
-11. Shepherd writes `'G'` to the gate; only now does the child `execvp`
+10. Shepherd sends `MSG_CHILD_STARTED`. BEAM adopts the descriptors into
+    monitored resources, reads the pid, prepares its state and sends `CMD_HANDOFF_ACK`
+11. Only after receiving that byte does the shepherd write `'G'` to the gate
+    and let the child `execvp`
 12. Bidirectional command/notification flow starts
 13. On child exit: SIGKILL of the remaining process group (while the zombie
     leader still pins the pgid), reap, cgroup cleanup, *then*
@@ -46,8 +48,9 @@ Communication between the BEAM and the shepherd binary occurs over a Unix domain
 
 Any shepherd failure in steps 8–11 closes the gate (the child `_exit(127)`s
 without exec), SIGKILLs and reaps the child, and only then sends `MSG_ERROR`
-when the UDS is usable. The BEAM therefore never sees an error for a spawn
-whose command ran.
+when the UDS is usable. A handoff rejected before the ACK has not run the
+command. Once the ACK is sent, losing the caller or its reply leaves the
+outcome unknown: a retry can run the command twice.
 
 ## Authentication Handshake
 
@@ -100,11 +103,30 @@ Once the child is parked on the exec gate, the shepherd sends file descriptors u
 
 The pidfd is optional and always last: Linux ≥ 5.3 only, skipped silently on
 `ENOSYS` or any other `pidfd_open` failure. The shepherd closes its own copy
-after sending. The BEAM accepts either count, wraps the pidfd with
-`nif_create_fd/2` (so the owner monitor closes it) and uses it for direct
-signals via `nif_pidfd_send_signal/2`.
+after sending. When usable, it is adopted with the I/O FDs and used for
+direct signals via `nif_pidfd_send_signal/2`. If the OS denies that syscall
+to the BEAM, native adoption closes the unusable pidfd before returning.
 
-The iov payload is a single dummy byte (`0x00`). The BEAM receives this via `:socket.recvmsg/5` and decodes FDs from the control message as native-endian 32-bit integers.
+**Who closes what:**
+
+- Before receipt, the shepherd owns its originals; the socket queue holds
+  the in-transit rights and the kernel releases them on socket teardown.
+- The authenticated socket is private to the spawning process. OTP keeps
+  its descriptor throughout. The receiving NIF uses a monitored,
+  close-on-exec duplicate for `recvmsg(MSG_DONTWAIT)` and `enif_select`.
+  This duplicate is closed after the receive, on timeout or on owner death.
+- `recvmsg` consumes exactly the one-byte filler (`0x00`), never the start
+  frame. Within that same NIF call, it collects all installed rights and
+  duplicates the PTY master for independent stdin/stdout lifetimes. A bad
+  count, truncated control, bad type, failed duplication or failed resource
+  setup closes the entire batch. No newly installed FD is returned as an
+  integer or left to a later BEAM call to wrap.
+- On success, one monitored resource owns each descriptor. A subsequent
+  handshake error closes these resources; if the receiver dies between
+  steps, its owner monitors close them, including the pidfd. Without the ACK
+  the shepherd fails the spawn on EOF, an invalid byte, or its 10 s deadline.
+- A pre-FD `MSG_ERROR` has no rights: the NIF recognises its opcode and
+  the BEAM reads the length and diagnostic under the same handoff deadline.
 
 ## Message Format
 
@@ -114,21 +136,13 @@ opcode-determined payload.
 ### Framing is the reader's job
 
 The transport is `SOCK_STREAM`, so **a frame boundary is not a read boundary**.
-A single `read`/`recvmsg` can deliver part of one message, several messages, or
-the tail of the `SCM_RIGHTS` iov byte followed by two whole messages. Both
-sides must therefore buffer:
+Reads can split one frame or coalesce several. In the handshake each side
+reads only as many bytes as the current field needs. In the command loop:
 
 - The shepherd keeps a carry-over buffer across `poll()` iterations and
   dispatches per-opcode lengths (`command_length/1` in `shepherd.c`).
 - The BEAM keeps `State.uds_carry` and parses with
   `NetRunner.Process.Protocol.parse_uds_message/1`, retaining any unconsumed tail.
-
-This is not theoretical. For a child that exits before the BEAM's `recvmsg`,
-the iov byte, `MSG_CHILD_STARTED` and `MSG_CHILD_EXITED` all coalesce into one
-11-byte read. An earlier version parsed `MSG_CHILD_STARTED` and discarded the
-remainder, losing the exit status for every fast-exiting command — the caller
-then waited out a 5 s timeout and received a synthetic `137` instead of the
-real status.
 
 ### Unknown opcodes
 
@@ -146,6 +160,7 @@ version negotiation: shepherd and library always ship together.
 | `0x01` | `CMD_KILL` | `signal_number` (1 byte) | Kill the child process group with given signal |
 | `0x02` | `CMD_CLOSE_STDIN` | (none) | Close shepherd's copy of stdin write FD |
 | `0x03` | `CMD_SET_WINSIZE` | `rows` (2 bytes, big-endian) + `cols` (2 bytes, big-endian) | Set PTY window size via `ioctl(TIOCSWINSZ)` |
+| `0x04` | `CMD_HANDOFF_ACK` | (none) | Handshake only: the BEAM accepted descriptors and pid; permits exec |
 
 ### Shepherd → BEAM Messages
 
@@ -165,7 +180,7 @@ version negotiation: shepherd and library always ship together.
   sleep) is reported as `137`
 - A failure after `MSG_CHILD_STARTED` but before exec (e.g. SIGTERM to the
   shepherd mid-hand-off) sends `MSG_ERROR` followed by
-  `MSG_CHILD_EXITED(137)`
+  `MSG_CHILD_EXITED` with the parked child's teardown status
 
 ## Kill Protocol
 
