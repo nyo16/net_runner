@@ -37,7 +37,7 @@ defmodule NetRunner.Process.Cgroup do
   defp await_eof(socket, deadline) do
     timeout = max(deadline - System.monotonic_time(:millisecond), 0)
 
-    case :socket.recv(socket, 0, timeout) do
+    case :socket.recv(socket, 0, [], timeout) do
       {:ok, data} when byte_size(data) > 0 ->
         await_eof(socket, deadline)
 
