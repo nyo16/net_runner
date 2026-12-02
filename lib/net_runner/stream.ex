@@ -10,6 +10,7 @@ defmodule NetRunner.Stream do
 
   alias NetRunner.InputWriter
   alias NetRunner.Process, as: Proc
+  alias NetRunner.Process.Options
 
   # A stream that reached :eof has a child which already closed stdout, so it is
   # on its way out and a short grace suffices; a caller-supplied :kill_timeout
@@ -67,6 +68,7 @@ defmodule NetRunner.Stream do
       opts
       |> Keyword.drop([:input, :input_buffer])
       |> Keyword.put_new(:owner, self())
+      |> Options.discard_disabled_stderr!()
 
     case Proc.start(cmd, args, process_opts) do
       {:ok, pid} ->
@@ -91,28 +93,27 @@ defmodule NetRunner.Stream do
 
   defp build_stream(pid, input, input_buffer, eof_grace) do
     Stream.resource(
-      fn ->
-        # Re-register the owner here: this fun runs in the consumer, whereas the
-        # :owner passed at spawn time is whichever process built the stream.
-        # Building in A and consuming in B is a normal idiom, and A finishing
-        # first must not kill the child out from under B. set_owner/2 replaces
-        # the monitor, so the spawn-time owner still covers the window before
-        # the first consumption.
-        Proc.set_owner(pid, self())
-        {:reading, InputWriter.start(pid, input, input_buffer)}
-      end,
+      fn -> start_reading(pid, input, input_buffer) end,
       fn acc -> read_next(pid, acc) end,
-      fn
-        {:done, writer} ->
-          InputWriter.reap(writer, :done)
-          cleanup_process(pid, :eof, eof_grace)
-
-        {:reading, writer} ->
-          # The consumer halted mid-stream.
-          InputWriter.reap(writer, :halted)
-          cleanup_process(pid, :halted, eof_grace)
-      end
+      fn {state, writer} -> finish_reading(pid, state, writer, eof_grace) end
     )
+  end
+
+  defp start_reading(pid, input, input_buffer) do
+    # A stream can be built in A and consumed in B; hand ownership to B.
+    Proc.set_owner(pid, self())
+    {:reading, InputWriter.start(pid, input, input_buffer)}
+  catch
+    kind, reason ->
+      # Stream.resource's after-fun does not run if its start-fun fails.
+      Proc.stop(pid)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp finish_reading(pid, state, writer, eof_grace) do
+    InputWriter.reap(writer, if(state == :done, do: :done, else: :halted))
+  after
+    cleanup_process(pid, if(state == :done, do: :eof, else: :halted), eof_grace)
   end
 
   # The writer is carried through the accumulator untouched and reaped once in

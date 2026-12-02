@@ -6,6 +6,17 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `run/2`, `stream/2` and `stream!/2` now drain and discard pipe-mode stderr
+  when `stderr: :disabled`, so a verbose child cannot stall on a full stderr
+  pipe. Manual `NetRunner.Process` stderr reads and merged PTY output are unchanged.
+- `run/2` accepts explicit `timeout: :infinity` as well as `nil`. Invalid
+  timeouts and output caps now raise `ArgumentError` before spawning. A zero
+  output cap accepts empty stdout and returns an empty partial on overflow.
+- High-level calls clean up the spawned process and I/O tasks even if the
+  caller catches an exception during I/O setup or collection.
+
 ## [1.7.0] - 2026-11-16
 
 Remediation of the 2026-11-15 project-health audit: kill-path and teardown

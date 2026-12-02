@@ -59,6 +59,19 @@ defmodule NetRunner.Process.Options do
   @spec cgroup_path_max_bytes() :: pos_integer()
   def cgroup_path_max_bytes, do: @cgroup_path_max_bytes
 
+  @doc false
+  @spec discard_disabled_stderr!(keyword()) :: keyword()
+  def discard_disabled_stderr!(opts) do
+    # run/2 and the streams expose no manual stderr reader. Keep the pipe
+    # flowing without retaining a diagnostic tail. A PTY has no stderr pipe.
+    if Keyword.get(opts, :stderr) == :disabled and Keyword.get(opts, :pty, false) == false do
+      validate_stderr_tail_bytes!(Keyword.get(opts, :stderr_tail_bytes, 0))
+      opts |> Keyword.put(:stderr, :consume) |> Keyword.put(:stderr_tail_bytes, 0)
+    else
+      opts
+    end
+  end
+
   @doc """
   Validates spawn option keys and values, raising `ArgumentError` on an
   unknown key or a malformed value. Returns normalized `opts`: an unprefixed
