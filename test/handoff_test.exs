@@ -100,4 +100,53 @@ defmodule NetRunner.HandoffTest do
       end
     end
   end
+
+  # The other side of the ACK: Process.start/3 has returned, but the shepherd
+  # has not yet read the ACK when it is asked to terminate. The command must
+  # not run, and the caller gets the parked child's status, not a ladder 143.
+  test "a termination signal before the ACK is read aborts the spawn without exec" do
+    dir = tmp_dir("nr_term")
+    path = Path.join(dir, "s")
+    marker = Path.join(dir, "ran")
+    token = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    {:ok, listener} = :socket.open(:local, :stream)
+    :ok = :socket.bind(listener, %{family: :local, path: path})
+    :ok = :socket.listen(listener)
+    args = ["-c", ~S(printf ran > "$1"), "sh", marker]
+    {argv, nil} = Protocol.shepherd_argv(path, "/bin/sh", args, [])
+    shepherd = Path.join(to_string(:code.priv_dir(:net_runner)), "shepherd")
+    port = Port.open({:spawn_executable, shepherd}, [:nouse_stdio, :exit_status, args: argv])
+    true = Port.command(port, token)
+
+    {:ok, conn} = :socket.accept(listener, 5_000)
+    :ok = :socket.close(listener)
+    {:ok, ^token} = :socket.recv(conn, 32, [], 5_000)
+    {:ok, pipes} = Exec.receive_fds(conn, false)
+    {:ok, child} = Protocol.recv_child_started(conn, System.monotonic_time(:millisecond) + 5_000)
+
+    # No ACK was sent, so the shepherd is still waiting for it.
+    {:os_pid, shepherd_pid} = Port.info(port, :os_pid)
+    {_, 0} = System.cmd("kill", ["-TERM", Integer.to_string(shepherd_pid)])
+
+    assert {{:shepherd_error, message}, rest} = recv_frame(conn, <<>>)
+    assert message =~ "terminated by signal"
+    assert {{:child_exited, status}, <<>>} = recv_frame(conn, rest)
+    # The parked child saw its gate close (127) or lost the race to SIGKILL (137).
+    assert status in [127, 137]
+    assert_receive {^port, {:exit_status, 1}}, 5_000
+    refute File.exists?(marker)
+    refute os_pid_alive?(child)
+    for {_name, %Pipe{} = pipe} <- pipes, do: Pipe.close(pipe)
+  end
+
+  defp recv_frame(conn, buffer) do
+    case Protocol.parse_uds_message(buffer) do
+      {:ok, frame, rest} ->
+        {frame, rest}
+
+      :incomplete ->
+        {:ok, more} = :socket.recv(conn, 0, [], 5_000)
+        recv_frame(conn, buffer <> more)
+    end
+  end
 end
