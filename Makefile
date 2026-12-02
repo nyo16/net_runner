@@ -127,7 +127,7 @@ NIF_SRC = $(C_SRC_DIR)/net_runner_nif.c
 
 HEADERS = $(C_SRC_DIR)/protocol.h $(C_SRC_DIR)/utils.h
 
-.PHONY: all clean asan bench bench-perf bench-claims bench-deadlock bench-spawn bench-exec
+.PHONY: all clean asan bench bench-perf bench-claims bench-deadlock bench-spawn bench-exec bench-memory
 
 all: $(call esc,$(SHEPHERD)) $(call esc,$(NIF_LIB))
 
@@ -160,7 +160,7 @@ clean:
 # MIX_ENV=prod is not optional: the BEAM side compiles differently in dev and
 # dev-mode numbers are not comparable to anything published.
 BENCH_ENV = MIX_ENV=prod
-BENCH_TARGETS = bench-perf bench-claims bench-deadlock bench-spawn bench-exec
+BENCH_TARGETS = bench-perf bench-claims bench-deadlock bench-spawn bench-exec bench-memory
 
 bench: $(BENCH_TARGETS)
 
@@ -183,4 +183,7 @@ bench-spawn:
 
 bench-exec:
 	$(BENCH_ENV) mix run bench/exec_baseline.exs
+
+bench-memory:
+	$(BENCH_ENV) mix run bench/memory.exs
 endif
