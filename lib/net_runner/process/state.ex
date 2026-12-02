@@ -45,10 +45,8 @@ defmodule NetRunner.Process.State do
     # yields so a retry pass over N parked writes queues one resume message,
     # not N.
     continue_writes_scheduled?: false,
-    # {path, inode} of the cgroup leaf this spawn created, or nil. Only
-    # consulted when the shepherd dies without reporting: the BEAM then
-    # removes the leaf itself, if it is still the same one.
-    cgroup: nil,
+    # The native cgroup guardian holds the UDS open until it finishes.
+    cgroup?: false,
     # pty: true. Gates set_window_size/3 (pipe mode has no terminal).
     pty_mode: false,
     # Yield budgets, always set by Process.init/1 (defaults live there;
@@ -82,7 +80,7 @@ defmodule NetRunner.Process.State do
           stderr_tail_bytes: non_neg_integer(),
           uds_carry: binary(),
           protocol_error?: boolean(),
-          cgroup: NetRunner.Process.Cgroup.leaf() | nil,
+          cgroup?: boolean(),
           pty_mode: boolean(),
           write_budget: pos_integer() | nil,
           stderr_drain_chunks: pos_integer() | nil,

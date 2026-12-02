@@ -1360,10 +1360,7 @@ defmodule NetRunner.Process do
         "orphaned process group and reporting 137"
     )
 
-    # The dead shepherd can no longer cgroup.kill and remove its leaf; left in
-    # place it would make every later spawn on this path fail. Bounded
-    # (~1 s) and only on this rare path.
-    if state.cgroup, do: Cgroup.remove_orphaned_leaf(state.cgroup)
+    if state.cgroup?, do: Cgroup.await_cleanup(state.uds_socket)
 
     finish_exit(state, 137)
   end

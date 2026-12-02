@@ -76,8 +76,10 @@ accepting, so an impostor costs only its own connection.
 The shepherd binary and the Elixir library always ship together, so there is
 no compatibility shim for token-less shepherds.
 
-The shepherd applies `--cwd` after sending its token (it never learns whether
-the BEAM accepted it). The token must remain the first frame on the socket.
+The shepherd applies `--cwd` after sending its token, which must be the
+first frame on the socket. For cgroup spawns using `--token-fd`, the BEAM
+sends `'C'` on fd 3 after authenticating the UDS; the shepherd waits for
+that permit before creating the leaf. This is not a UDS frame.
 
 A shepherd that never receives its token exits after `TOKEN_READ_TIMEOUT_MS`
 (10 s, the BEAM's accept deadline). The BEAM unlinks the port for the token
@@ -211,8 +213,8 @@ The shepherd watches the UDS with `poll()`:
   instead of being replaced by the ladder
 - SIGTERM/SIGINT/SIGHUP/SIGQUIT delivered to the shepherd take the same path
   through its self-pipe
-- The shepherd also polls its fd-3 port channel (the BEAM writes only the
-  token there and later bytes are discarded): EOF, an error, `POLLHUP` or
+- The shepherd also polls its fd-3 port channel (token and, for a cgroup
+  spawn, setup permit; later bytes are discarded): EOF, an error, `POLLHUP` or
   `POLLNVAL` means the port was closed. If the UDS remains open, dispatch
   its already queued controls (at most 64 KiB) without waiting for new bytes,
   then tear down. The final partial command, if any, is discarded.

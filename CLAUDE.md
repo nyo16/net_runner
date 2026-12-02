@@ -42,7 +42,7 @@ NetRunner is a safe OS process execution library for Elixir with NIF-based backp
 1. BEAM creates a UDS listener at a random private temp path and a random 32-hex token
 2. `Port.open` (`:nouse_stdio`) launches shepherd with the UDS path as argv[1] and `--token-fd`; BEAM writes the token over fd 3
 3. Shepherd connects, checks that the listener's owner (the UDS peer) runs as its own effective uid (SO_PEERCRED / getpeereid, fail-closed), then echoes the token as the first frame (BEAM rejects unauthenticated connects)
-4. Shepherd forks the child, which blocks on the exec gate; shepherd sends pipe FDs (plus a Linux pidfd when `pidfd_open` succeeds) via SCM_RIGHTS, then `MSG_CHILD_STARTED(pid)`
+4. Only with `:cgroup_path`, BEAM permits setup over fd 3; a native guardian creates and pins the leaf. The shepherd forks the child behind its exec gate, migrates it if requested, sends FDs (including a Linux pidfd when available) via SCM_RIGHTS, then sends `MSG_CHILD_STARTED(pid)`.
 5. BEAM adopts all descriptors in the receiving NIF, including a local PTY duplicate when needed. After accepting the pid it sends `CMD_HANDOFF_ACK`.
 6. Only upon ACK does the shepherd write `'G'` to the exec gate; the child can then `execvp`. The GenServer registers with Watcher.
 
@@ -54,7 +54,7 @@ NetRunner is a safe OS process execution library for Elixir with NIF-based backp
 - `NetRunner.Process.Options` — spawn-option contract: key list, validation, env/cgroup normalisation, `default_kill_timeout/0`
 - `NetRunner.Nif` — NIF stubs (`nif_receive_fds`, `nif_read`, `nif_write`, `nif_close`, `nif_kill`, `nif_kill_group`, `nif_pidfd_send_signal`, …)
 - `NetRunner.Process.Protocol` — shepherd wire format: frame constants, parser, command encoders, shepherd argv grammar
-- `NetRunner.Process.Cgroup` — BEAM-side cgroup leaf removal when the shepherd dies without cleaning up
+- `NetRunner.Process.Cgroup` — permits authenticated setup and waits for native cleanup completion; the guardian, not the BEAM, owns the cgroup leaf
 - `NetRunner.Process.Pipe` — thin struct around a NIF FD resource
 - `NetRunner.Process.Operations` — pending operation queue (park on EAGAIN, retry on select)
 - `NetRunner.Stream` — `Stream.resource` wrapper with concurrent input writer Task

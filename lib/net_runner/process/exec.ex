@@ -46,6 +46,7 @@ defmodule NetRunner.Process.Exec do
              ),
            :ok <- cleanup_listener(listen_socket, uds_path) do
         # conn_socket and shepherd_port are now live — clean up on any failure
+        if opts[:cgroup_path], do: Cgroup.permit(shepherd_port)
         setup_after_connection(conn_socket, shepherd_port, cmd, args, opts, pty_mode)
       end
 
@@ -279,9 +280,14 @@ defmodule NetRunner.Process.Exec do
       {:ok, state}
     else
       {:error, reason} ->
-        safe_close_socket(conn_socket)
         safe_port_close(shepherd_port)
-        {:error, reason}
+        cleanup = if opts[:cgroup_path], do: Cgroup.await_cleanup(conn_socket), else: :ok
+        safe_close_socket(conn_socket)
+
+        case cleanup do
+          :ok -> {:error, reason}
+          {:error, cause} -> {:error, {:cgroup_cleanup_unconfirmed, reason, cause}}
+        end
     end
   end
 
@@ -329,7 +335,7 @@ defmodule NetRunner.Process.Exec do
       pty_mode: pty_mode,
       stderr_mode: stderr_mode,
       stderr_tail_bytes: Keyword.get(opts, :stderr_tail_bytes, 8_192),
-      cgroup: Cgroup.identify(Keyword.get(opts, :cgroup_path)),
+      cgroup?: not is_nil(opts[:cgroup_path]),
       uds_carry: carry,
       status: :running
     }
