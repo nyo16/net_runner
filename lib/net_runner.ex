@@ -38,18 +38,18 @@ defmodule NetRunner do
   Malformed options are programmer errors and raise `ArgumentError` — unknown
   keys (`Keyword.validate!/2`) as well as invalid values (`:output`,
   `:input_buffer`, `:stderr`, `:stderr_tail_bytes`, `:cgroup_path`, `:cwd`,
-  `:env`, `:no_new_privs`, `:kill_timeout`). Runtime spawn failures (an invalid command,
-  shepherd errors) return `{:error, reason}` instead. This convention holds
-  at every NetRunner entry point.
+  `:env`, `:no_new_privs`, `:kill_timeout`, `:timeout`, `:max_output_size`).
+  Runtime spawn failures (an invalid command, shepherd errors) return
+  `{:error, reason}` instead. This convention holds at every NetRunner entry point.
 
   ## Options
 
     * `:stderr` - `:consume` (default, drained internally so the child never
       blocks on a full stderr pipe), `:capture` (drained the same way, and the
       retained tail is returned as a third element in the result tuple) or
-      `:disabled`. In `:consume`/`:capture` mode only the most-recent
-      `:stderr_tail_bytes` of stderr are retained (see
-      `NetRunner.Process.stderr_tail/1`); the rest is drained and dropped.
+      `:disabled` (drained and discarded). PTY output stays merged. In
+      `:consume`/`:capture` mode only the most recent `:stderr_tail_bytes`
+      are retained (see `NetRunner.Process.stderr_tail/1`).
     * `:stderr_tail_bytes` - cap (bytes) on the retained stderr tail. Default
       `8192`, max `1_048_576`. `0` retains nothing. The tail is raw bytes and
       may begin mid-character, so treat it as diagnostic text, not valid UTF-8.
@@ -64,12 +64,16 @@ defmodule NetRunner do
       that many bytes (elements are never split), trading stdin latency for
       throughput — `input_buffer: 65_536` makes `File.stream!` line input
       cheap. Eager lists always coalesce; a plain binary is a single write.
-    * `:timeout` - maximum wall-clock time in milliseconds. Sends SIGTERM then SIGKILL
-      on timeout. Returns `{:error, :timeout}` instead of `{output, exit_status}`.
-      A child that ignores SIGTERM is SIGKILLed after `:kill_timeout` (default
-      5 000 ms), so the worst-case return is `timeout + kill_timeout`.
-    * `:max_output_size` - maximum bytes to collect from stdout. Kills the process
-      and returns `{:error, {:max_output_exceeded, partial_output}}` if exceeded.
+    * `:timeout` - milliseconds to wait for I/O and child exit, from `0` to
+      `4_294_967_295`. `nil` (default) and `:infinity` mean no timeout.
+      The wait starts after input preparation, process spawn and I/O task
+      setup. On timeout, returns `{:error, :timeout}` after cleanup; a child
+      that ignores SIGTERM gets up to `:kill_timeout` (default 5 000 ms)
+      before SIGKILL.
+    * `:max_output_size` - non-negative limit on collected stdout bytes, or
+      `nil` (default) for no limit. Exceeding it kills the process and returns
+      `{:error, {:max_output_exceeded, partial_output}}` with the first
+      `:max_output_size` bytes as a binary. `0` accepts only empty stdout.
     * `:cwd` - working directory for the child. Defaults to the BEAM working
       directory. Relative values use the BEAM working directory as their base.
       The child resolves relative paths and executables from `:cwd`. A failed
@@ -172,14 +176,17 @@ defmodule NetRunner do
     run_impl(cmd, args, opts)
   end
 
+  # Largest finite `receive ... after` timeout supported across our OTP range.
+  @max_timeout_ms 4_294_967_295
+
   defp run_impl(cmd, args, opts) do
     opts = Keyword.validate!(opts, @run_opts)
     # Eager lists coalesce (and are validated) here, before anything is
     # spawned, so a malformed list raises with no child to leak.
     input = InputWriter.prepare(Keyword.get(opts, :input, nil))
     input_buffer = InputWriter.validate_buffer!(Keyword.get(opts, :input_buffer, 0))
-    timeout = Keyword.get(opts, :timeout, nil)
-    max_output_size = Keyword.get(opts, :max_output_size, nil)
+    timeout = validate_timeout!(Keyword.get(opts, :timeout))
+    max_output_size = validate_output_size!(Keyword.get(opts, :max_output_size))
     output = validate_output!(Keyword.get(opts, :output, :binary))
     capture_stderr? = Keyword.get(opts, :stderr, :consume) == :capture
 
@@ -192,6 +199,7 @@ defmodule NetRunner do
       # Process down — without an owner monitor a killed caller leaks the
       # GenServer, Watcher and child for the VM's lifetime.
       |> Keyword.put(:owner, self())
+      |> Options.discard_disabled_stderr!()
       |> then(fn process_opts ->
         # :capture is run/2 sugar over :consume — the Process level only
         # knows :consume/:disabled; run/2 reads the tail back at the end.
@@ -241,6 +249,23 @@ defmodule NetRunner do
     :ok
   end
 
+  defp validate_timeout!(timeout) when timeout in [nil, :infinity], do: :infinity
+  defp validate_timeout!(ms) when is_integer(ms) and ms in 0..@max_timeout_ms, do: ms
+
+  defp validate_timeout!(other) do
+    raise ArgumentError,
+          ":timeout must be nil, :infinity or an integer in 0..#{@max_timeout_ms} (ms), " <>
+            "got: #{inspect(other)}"
+  end
+
+  defp validate_output_size!(nil), do: nil
+  defp validate_output_size!(bytes) when is_integer(bytes) and bytes >= 0, do: bytes
+
+  defp validate_output_size!(other) do
+    raise ArgumentError,
+          ":max_output_size must be nil or a non-negative integer (bytes), got: #{inspect(other)}"
+  end
+
   defp validate_output!(mode) when mode in [:binary, :iodata], do: mode
 
   defp validate_output!(other) do
@@ -261,14 +286,19 @@ defmodule NetRunner do
     # it started. Now it crosses one boundary, and run_io's closure carries
     # no input at all. Task.async links the writer to the caller exactly as
     # the run_io task already was, so a writer crash propagates the same way.
-    started = System.monotonic_time(:millisecond)
     writer = InputWriter.start(pid, io.input, io.input_buffer)
-    io = %{io | input: nil}
-    task = Task.async(fn -> run_io(pid, io) end)
+    run_with_writer(pid, writer, timeout, %{io | input: nil})
+  after
+    # The owner may rescue an exception and keep running; its monitor is
+    # not a substitute for releasing this server and its shepherd here.
+    Proc.stop(pid)
+  end
 
-    result =
-      (Task.yield(task, timeout || :infinity) || Task.shutdown(task))
-      |> handle_run_result(pid, io.kill_timeout)
+  defp run_with_writer(pid, writer, timeout, io) do
+    task = Task.async(fn -> run_io(pid, io) end)
+    started = System.monotonic_time(:millisecond)
+    reply = await_reader(task, timeout)
+    result = handle_run_result(reply, pid, io.kill_timeout)
 
     # Reaped by its owner. :done only after a natural end of output, and the
     # join never runs past what is left of :timeout; on a timeout or error the
@@ -279,14 +309,22 @@ defmodule NetRunner do
       InputWriter.reap(writer, :done, remaining_ms(timeout, started))
     end
 
-    # run/2 never hands the pid to the caller, so nothing else can ever stop
-    # this server. Without it, each call leaks the Process GenServer, its
-    # Watcher, the UDS socket and three pipe FDs for the lifetime of the VM.
-    Proc.stop(pid)
     result
+  catch
+    kind, reason ->
+      InputWriter.reap(writer, :halted)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
-  defp remaining_ms(nil, _started), do: :infinity
+  defp await_reader(task, timeout) do
+    Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill)
+  catch
+    kind, reason ->
+      Task.shutdown(task, :brutal_kill)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp remaining_ms(:infinity, _started), do: :infinity
 
   defp remaining_ms(timeout, started),
     do: max(timeout - (System.monotonic_time(:millisecond) - started), 0)
@@ -333,7 +371,8 @@ defmodule NetRunner do
       interactive stdin wants), a positive value batches elements into
       writes of up to that many bytes for throughput. Eager lists always
       coalesce.
-    * `:stderr` - `:consume` (default) or `:disabled`
+    * `:stderr` - `:consume` (default) or `:disabled` (drain and discard);
+      with a PTY, stderr is part of the streamed output
     * `:stderr_tail_bytes` - cap on the retained stderr tail, as in `run/2`
     * `:pty`, `:cgroup_path`, `:kill_timeout` - passed through to the
       underlying `NetRunner.Process`, as in `run/2`

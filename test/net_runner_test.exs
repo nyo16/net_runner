@@ -34,6 +34,42 @@ defmodule NetRunnerTest do
       assert {"hello\n", 0} = NetRunner.run(~w(echo hello), max_output_size: 1_000)
     end
 
+    test "nil, explicit infinity and the largest finite timeout allow normal completion" do
+      for timeout <- [nil, :infinity, 4_294_967_295] do
+        assert {"hello", 0} = NetRunner.run(~w(cat), input: "hello", timeout: timeout)
+      end
+    end
+
+    test "zero timeout does not wait for a running child" do
+      assert {:error, :timeout} = NetRunner.run(~w(sleep 30), timeout: 0)
+    end
+
+    test "invalid run limits raise before executing the command" do
+      marker = Path.join(tmp_dir("net_runner_limits"), "started")
+      cmd = ["touch", marker]
+
+      for timeout <- [-1, 0.5, false, :forever, 4_294_967_296] do
+        assert_raise ArgumentError, ~r/:timeout/, fn -> NetRunner.run(cmd, timeout: timeout) end
+      end
+
+      for size <- [-1, 0.5, false, :infinity] do
+        assert_raise ArgumentError, ~r/:max_output_size/, fn ->
+          NetRunner.run(cmd, max_output_size: size)
+        end
+      end
+
+      refute File.exists?(marker)
+    end
+
+    test "an exact stdout cap succeeds; overflow returns exactly the binary prefix" do
+      cmd = ["sh", "-c", "printf abc"]
+      assert {"", 0} = NetRunner.run(~w(true), max_output_size: 0)
+      assert {"abc", 0} = NetRunner.run(cmd, max_output_size: 3)
+      assert {"abc", 0} = NetRunner.run(cmd, max_output_size: nil)
+      assert {:error, {:max_output_exceeded, ""}} = NetRunner.run(cmd, max_output_size: 0)
+      assert {:error, {:max_output_exceeded, "ab"}} = NetRunner.run(cmd, max_output_size: 2)
+    end
+
     test "a truncated partial pins only its own bytes (PERF-5)" do
       for max <- [1, 1_000, 100_000] do
         assert {:error, {:max_output_exceeded, partial}} =
@@ -82,6 +118,77 @@ defmodule NetRunnerTest do
       output = Enum.join(stream)
       assert output == "hello\n"
     end
+  end
+
+  describe "high-level stderr: :disabled" do
+    # More than the grown stderr pipe on Linux as well as a macOS pipe.
+    # Redirect dd's statistics separately so they can't pollute stdout.
+    @noisy ["sh", "-c", "dd if=/dev/zero bs=65536 count=32 >&2 2>/dev/null && printf ok; exit 7"]
+
+    test "run drains a noisy child's stderr without changing stdout or status" do
+      assert {"ok", 7} = NetRunner.run(@noisy, stderr: :disabled, timeout: 5_000)
+
+      assert {"ok", 7, tail} =
+               NetRunner.run(@noisy, stderr: :capture, stderr_tail_bytes: 4, timeout: 5_000)
+
+      assert tail == <<0, 0, 0, 0>>
+    end
+
+    test "streams discard stderr even with a positive tail setting" do
+      name = __MODULE__.DiscardStream
+      opts = [stderr: :disabled, stderr_tail_bytes: 64, name: name]
+      assert {:ok, stream} = NetRunner.stream(@noisy, opts)
+      assert {:ok, 7} = NetRunner.Process.await_exit(name, 5_000)
+      assert NetRunner.Process.stderr_tail(name) == ""
+      assert Enum.join(stream) == "ok"
+
+      task = Task.async(fn -> @noisy |> NetRunner.stream!(opts) |> Enum.join() end)
+      assert Task.await(task, 5_000) == "ok"
+    end
+
+    test "a discarded tail still has to be a valid size" do
+      for call <- [&NetRunner.run/2, &NetRunner.stream/2, &NetRunner.stream!/2] do
+        assert_raise ArgumentError, ~r/:stderr_tail_bytes/, fn ->
+          call.(~w(true), stderr: :disabled, stderr_tail_bytes: 1_048_577)
+        end
+      end
+    end
+
+    test "PTY stderr is still part of stdout" do
+      cmd = ["sh", "-c", "printf merged >&2"]
+      assert {"merged", 0} = NetRunner.run(cmd, pty: true, stderr: :disabled)
+      assert Enum.join(NetRunner.stream!(cmd, pty: true, stderr: :disabled)) == "merged"
+    end
+  end
+
+  test "a rescued stream consumer exception does not leave its writer or server running" do
+    owner = self()
+
+    input =
+      Stream.map(["ready", :wait], fn
+        "ready" ->
+          send(owner, {:writer, self()})
+          "ready"
+
+        :wait ->
+          receive do
+            :finish -> ""
+          after
+            10_000 -> ""
+          end
+      end)
+
+    name = __MODULE__.RescuedStream
+    stream = NetRunner.stream!(~w(cat), input: input, name: name)
+    server = Process.whereis(name)
+
+    assert_raise RuntimeError, "consumer failed", fn ->
+      Enum.each(stream, fn _chunk -> raise "consumer failed" end)
+    end
+
+    assert_received {:writer, writer}
+    refute Process.alive?(writer)
+    refute Process.alive?(server)
   end
 
   describe "input validation" do

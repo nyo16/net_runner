@@ -4,8 +4,8 @@ on:
   push:
     branches: [master]
     tags: ["v*"]
+  # Test the merge result even when the base is another layer of a PR stack.
   pull_request:
-    branches: [master]
 
 permissions:
   contents: read

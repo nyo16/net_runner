@@ -83,6 +83,11 @@ Enum.to_list(stream)
 NetRunner.run(~w(my_server), kill_timeout: 2000, timeout: 10_000)
 ```
 
+`run/2` starts its timeout after preparing the input, spawning the process,
+and setting up the I/O tasks. Cleanup can take additional time (`:kill_timeout`
+controls the SIGTERM grace). `nil` and `:infinity` both disable the timeout.
+Invalid timeout and output limits raise `ArgumentError` before the child starts.
+
 ## Input Validation and Error Returns
 
 `run/2` and `stream/2` return tagged errors for bad input instead of
@@ -542,10 +547,10 @@ end, max_concurrency: 20)
 |--------|------|---------|-------------|
 | `:input` | binary \| `Enumerable` of iodata | `nil` | Data to write to stdin. Written concurrently with reading stdout, so an input larger than the OS pipe buffers does not deadlock. Stdin is closed after the last chunk. |
 | `:input_buffer` | integer | `0` | Bytes of stdin coalescing for a *lazy* `:input` enumerable. `0` writes through element-by-element (what interactive stdin wants); a positive value batches elements into writes of up to that many bytes (elements are never split), e.g. `input_buffer: 65_536` for `File.stream!` line input. Eager lists always coalesce; a plain binary is a single write. |
-| `:timeout` | integer | `nil` | Wall-clock timeout in ms (`run/2` only) |
-| `:max_output_size` | integer | `nil` | Max bytes to collect (`run/2` only) |
+| `:timeout` | integer \| `nil` \| `:infinity` | `nil` | Time to wait for I/O and exit after setup, in ms (`0..4_294_967_295`, `run/2` only). |
+| `:max_output_size` | integer \| `nil` | `nil` | Maximum stdout bytes to collect (`run/2` only). `nil` is unlimited; `0` accepts only empty stdout. On overflow the error includes the first `:max_output_size` bytes. |
 | `:output` | atom | `:binary` | Result shape for collected stdout (`run/2` only): `:binary` concatenates chunks into one binary; `:iodata` returns the collected chunks as iodata and skips the final flatten (an extra full-size allocation + copy for large outputs). The `max_output_exceeded` partial is always a binary. |
-| `:stderr` | atom | `:consume` | `:consume` (drained internally), `:capture` (drained, and the retained tail is returned as a third tuple element: `{output, exit_status, stderr}`) or `:disabled` |
+| `:stderr` | atom | `:consume` | `:consume` (drain internally), `:capture` (also return the retained tail in `{output, exit_status, stderr}`, `run/2` only) or `:disabled` (drain and discard). PTY output stays merged. |
 | `:stderr_tail_bytes` | integer | `8192` | Cap on the retained stderr tail; `0..1_048_576`. `0` retains nothing. |
 | `:env` | map \| list of pairs \| `{:replace, map \| list}` | `nil` | Child environment changes. A binary sets a variable. `nil` removes it. `{:replace, environment}` removes all unselected variables. The child resolves its executable against the modified `PATH`; `env:` must come from trusted input (see [Environment](#environment)). |
 | `:pty` | boolean | `false` | Use pseudo-terminal |
@@ -556,15 +561,17 @@ end, max_concurrency: 20)
 | `:pipe_size` | `:grown` \| `:default` | `:grown` (`Daemon`: `:default`) | Linux pipe sizing. `:grown` grows stdout to 1 MiB and stdin/stderr to 256 KiB for throughput, charged to the user's `pipe-user-pages-soft` budget while the pipes live; `:default` keeps the kernel's 64 KiB. No effect off Linux. See [docs/backpressure.md](docs/backpressure.md). |
 
 Unknown options raise `ArgumentError` (`Keyword.validate!/2`) instead of being
-silently ignored. `stream!/2` accepts the same options minus `:timeout`,
-`:max_output_size`, and `:output`, and raises `NetRunner.Error` (with the original reason in
-`:reason`) on spawn failure or a mid-stream read error.
+silently ignored. `stream!/2` rejects the run-only `:timeout`, `:max_output_size`
+and `:output`, and does not offer stderr capture. It raises `NetRunner.Error`
+(with the original reason in `:reason`) on spawn failure or a mid-stream read error.
 
 ### `NetRunner.Process.start/3`
 
 Accepts all options above except `:input`, `:input_buffer`, `:timeout`,
 `:max_output_size`, `:output`, and `:stderr` `:capture` (use `:consume` +
-`NetRunner.Process.stderr_tail/1`).
+`NetRunner.Process.stderr_tail/1`). Unlike `run/2` and the streams, a low-level
+pipe-mode process with `stderr: :disabled` leaves stderr for the caller to
+drain with `NetRunner.Process.read_stderr/2`.
 `NetRunner.Process.shutdown/3` owns the SIGTERM→await→SIGKILL escalation for
 callers that manage processes directly.
 
