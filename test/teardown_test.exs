@@ -4,7 +4,6 @@ defmodule NetRunner.TeardownTest do
   import NetRunner.TestHelpers
 
   alias NetRunner.Daemon
-  alias NetRunner.Nif
   alias NetRunner.Process, as: Proc
 
   @cat System.find_executable("cat") || raise("these tests require `cat`")
@@ -158,16 +157,6 @@ defmodule NetRunner.TeardownTest do
         |> Enum.join()
 
       assert collected == payload
-    end
-  end
-
-  describe "nif_create_fd fd-type guard" do
-    # read/write now run on normal schedulers, which is only safe while every
-    # fd honours O_NONBLOCK. The guard turns that invariant from a comment
-    # into an enforced precondition — a regular-file fd would block a
-    # scheduler rather than return EAGAIN.
-    test "rejects an fd that does not exist" do
-      assert {:error, :invalid_fd} = Nif.nif_create_fd(999_999, self())
     end
   end
 end

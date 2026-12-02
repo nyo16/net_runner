@@ -64,7 +64,7 @@ t.("UDS open+bind+listen+close+unlink", fn ->
 end)
 
 # Full GenServer start: validation + listener + Port.open + accept + SCM_RIGHTS
-# + 3x nif_create_fd + Watcher registration.
+# adoption + exec-gate ACK + Watcher registration.
 start_us =
   t.("Proc.start/3 (full spawn, no I/O)", fn ->
     {:ok, pid} = Proc.start(["/usr/bin/true"] |> hd(), [], [])

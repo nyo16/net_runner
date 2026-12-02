@@ -9,22 +9,6 @@ defmodule NetRunner.Process.Pipe do
   @type t :: %__MODULE__{resource: reference() | nil, eio_is_eof: boolean()}
 
   @doc """
-  Creates a new pipe by wrapping a raw FD in a NIF resource.
-
-  On error the caller retains ownership of the raw fd (see nif_create_fd)
-  and must close it via `Nif.nif_close_fd/1`.
-  """
-  def new(fd, owner) do
-    case Nif.nif_create_fd(fd, owner) do
-      {:ok, resource} ->
-        {:ok, %__MODULE__{resource: resource}}
-
-      {:error, _} = error ->
-        error
-    end
-  end
-
-  @doc """
   Reads up to `max_bytes` from the pipe.
   Returns `{:ok, binary}`, `{:error, :eagain}`, or `:eof`.
 

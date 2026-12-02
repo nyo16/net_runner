@@ -11,8 +11,8 @@
  *      exec gate
  *   4. Shepherd places the child in its cgroup (if requested), sends the
  *      child's FDs (plus a pidfd on Linux) via SCM_RIGHTS, sends
- *      MSG_CHILD_STARTED, and only then releases the gate: the command never
- *      runs before the BEAM holds its FDs
+ *      MSG_CHILD_STARTED, then waits for CMD_HANDOFF_ACK before releasing
+ *      the gate: the command never runs before the BEAM adopts its FDs
  *   5. Enters a poll() loop watching:
  *      - UDS for commands from BEAM (KILL, CLOSE_STDIN, SET_WINSIZE)
  *      - Signal pipe for SIGCHLD (child death) and termination signals
@@ -55,6 +55,7 @@
 #include <pty.h>
 #endif
 
+#include "cgroup.h"
 #include "protocol.h"
 #include "utils.h"
 
@@ -506,281 +507,6 @@ static int pty_master_fd = -1;
 /* cgroup v2 support (Linux only) */
 static char cgroup_path[CGROUP_PATH_MAX] = {0};
 
-/* Human-readable reason for the most recent cgroup_setup() failure. The
- * spawn paths send it to the BEAM as MSG_ERROR so the caller learns WHY
- * isolation could not be established. Only ever written on Linux; the
- * default covers the (unreachable) failure of the non-Linux stub. */
-static char cgroup_errmsg[256] = "cgroup setup failed";
-
-#ifdef __linux__
-#include <dirent.h>
-
-/* Set only when this shepherd created the cgroup directory itself. A
- * pre-existing directory belongs to someone else: attach the child to it,
- * but never cgroup.kill it or rmdir it on teardown. Cleared once the
- * directory is removed, so cleanup is idempotent. */
-static int cgroup_owned = 0;
-
-#define CGROUP_ROOT "/sys/fs/cgroup/"
-
-/* 1 if the cgroup directory dir holds processes of its own, 0 if not, -1 if
- * its cgroup.procs cannot be read. */
-static int cgroup_has_procs(const char *dir) {
-    char procs[576];
-    int n = snprintf(procs, sizeof(procs), "%s/cgroup.procs", dir);
-    if (n < 0 || (size_t)n >= sizeof(procs)) return -1;
-    int fd = open(procs, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    char c;
-    ssize_t r;
-    do {
-        r = read(fd, &c, 1);
-    } while (r < 0 && errno == EINTR);
-    close(fd);
-    if (r < 0) return -1;
-    return r > 0;
-}
-
-/* Create every ancestor of the leaf (the shared net_runner/ parent and any
- * intermediate components) on demand. EEXIST is success: concurrent spawns
- * into sibling leaves race on the same mkdir, and an ancestor created by an
- * admin or another shepherd is equally usable. Ancestors are shared, so
- * they are never cgroup.kill'ed or removed; adopting a pre-existing one does
- * not weaken the ownership guard, which stays on the leaf. 0755 so a
- * delegated user other than the creator can still traverse it. Failure gets
- * its own message so "no permission for cgroups at all" (EACCES on a
- * non-delegated root) is distinguishable from a leaf collision.
- *
- * An existing ancestor that holds processes is refused: it is another
- * spawn's live leaf (a nested cgroup_path), whose teardown cgroup.kill is
- * recursive and would SIGKILL our child and remove our leaf. */
-static int cgroup_create_ancestors(char *full_path) {
-    char *rel = full_path + strlen(CGROUP_ROOT);
-    for (char *p = strchr(rel, '/'); p != NULL && p[1] != '\0';
-         p = strchr(p + 1, '/')) {
-        *p = '\0';
-        int rc = mkdir(full_path, 0755);
-        int err = errno;
-        int populated = (rc != 0 && err == EEXIST) ? cgroup_has_procs(full_path) : 0;
-        *p = '/';
-        int rel_len = (int)(p - rel);
-        if (rc != 0 && err != EEXIST) {
-            ERROR_LOG("mkdir(%.*s) failed: %s", (int)(p - full_path), full_path,
-                      strerror(err));
-            snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-                     "cgroup_setup: cannot create parent cgroup %.*s: %s",
-                     rel_len > 160 ? 160 : rel_len, rel, strerror(err));
-            return -1;
-        }
-        if (populated != 0) {
-            snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-                     populated > 0
-                         ? "cgroup_setup: parent cgroup %.*s has live processes "
-                           "(nested cgroup_path)"
-                         : "cgroup_setup: cannot read parent cgroup %.*s",
-                     rel_len > 160 ? 160 : rel_len, rel);
-            return -1;
-        }
-    }
-    return 0;
-}
-
-static int cgroup_setup(pid_t child_pid) {
-    if (cgroup_path[0] == '\0') return 0;
-
-    char full_path[512];
-    char procs_path[576];
-
-    int n = snprintf(full_path, sizeof(full_path), CGROUP_ROOT "%s",
-                     cgroup_path);
-    if (n < 0 || (size_t)n >= sizeof(full_path)) {
-        ERROR_LOG("cgroup path too long");
-        snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-                 "cgroup_setup: path too long");
-        return -1;
-    }
-    if (cgroup_create_ancestors(full_path) != 0) return -1;
-
-    /* 0700 — the cgroup directory has no reason to be group/world
-     * readable. A pre-existing directory is fatal: we cannot know who
-     * owns it, cgroup_cleanup() would refuse to tear it down
-     * (cgroup_owned stays 0), and silently degrading containment the
-     * caller explicitly requested is worse than failing the spawn. */
-    if (mkdir(full_path, 0700) == 0) {
-        cgroup_owned = 1;
-    } else if (errno == EEXIST) {
-        ERROR_LOG("cgroup %s already exists; refusing to adopt it",
-                  full_path);
-        /* %.180s caps the interpolated path: cgroup_path may be up to 255
-         * bytes, and 14 + 180 + 44 + NUL must fit the 256-byte errmsg
-         * (gcc -Wformat-truncation under -Werror on glibc). */
-        snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-                 "cgroup_setup: %.180s already exists; teardown would not be owned",
-                 cgroup_path);
-        return -1;
-    } else {
-        int err = errno;
-        ERROR_LOG("mkdir(%s) failed: %s", full_path, strerror(err));
-        snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-                 "cgroup_setup: mkdir failed: %s", strerror(err));
-        return -1;
-    }
-
-    /* Teardown relies on cgroup.kill (Linux >= 5.14) to reach descendants
-     * that left the child's process group (setsid/setpgid daemonisers).
-     * Without it the only kill vector is kill(-pgid), so the containment
-     * the caller asked for would be partial — fail closed instead. The
-     * directory we just made is removed so a retry does not hit EEXIST. */
-    char kill_path[576];
-    n = snprintf(kill_path, sizeof(kill_path), "%s/cgroup.kill", full_path);
-    if (n < 0 || (size_t)n >= sizeof(kill_path)) {
-        ERROR_LOG("cgroup kill path too long");
-        snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-                 "cgroup_setup: kill path too long");
-        return -1;
-    }
-    if (access(kill_path, W_OK) != 0) {
-        int err = errno;
-        ERROR_LOG("%s unavailable: %s", kill_path, strerror(err));
-        snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-                 "cgroup_setup: cgroup.kill unavailable (%s); teardown could "
-                 "not reach escaped descendants",
-                 strerror(err));
-        if (rmdir(full_path) == 0) cgroup_owned = 0;
-        return -1;
-    }
-
-    n = snprintf(procs_path, sizeof(procs_path), "%s/cgroup.procs", full_path);
-    if (n < 0 || (size_t)n >= sizeof(procs_path)) {
-        ERROR_LOG("cgroup procs path too long");
-        snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-                 "cgroup_setup: procs path too long");
-        return -1;
-    }
-    FILE *f = fopen(procs_path, "w");
-    if (!f) {
-        int err = errno;
-        ERROR_LOG("failed to open %s: %s", procs_path, strerror(err));
-        snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-                 "cgroup_setup: open cgroup.procs failed: %s", strerror(err));
-        return -1;
-    }
-    if (fprintf(f, "%d\n", child_pid) < 0) {
-        int err = errno;
-        ERROR_LOG("write to %s failed: %s", procs_path, strerror(err));
-        fclose(f);
-        snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-                 "cgroup_setup: write to cgroup.procs failed: %s",
-                 strerror(err));
-        return -1;
-    }
-    /* The pid migration happens at write/flush time behind stdio
-     * buffering, so the real failures (EPERM without delegation, EBUSY on
-     * an inner node, ENOENT for a vanished cgroup) surface at fclose. An
-     * unchecked fclose here made isolation fail open. */
-    if (fclose(f) != 0) {
-        int err = errno;
-        ERROR_LOG("flush to %s failed: %s", procs_path, strerror(err));
-        snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-                 "cgroup_setup: write to cgroup.procs failed: %s",
-                 strerror(err));
-        return -1;
-    }
-    return 0;
-}
-
-/* Depth-first rmdir of path and every sub-cgroup below it (the child may
- * have created some). path is modified in place but restored; cap bounds
- * both the path and, with it, the recursion depth. cgroupfs has no
- * symlinks. Returns rmdir(path)'s result. */
-static int cgroup_rmdir_tree(char *path, size_t cap) {
-    DIR *d = opendir(path);
-    if (d != NULL) {
-        size_t len = strlen(path);
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN) continue;
-            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
-                continue;
-            size_t name_len = strlen(e->d_name);
-            if (len + 1 + name_len + 1 > cap) continue;
-            path[len] = '/';
-            memcpy(path + len + 1, e->d_name, name_len + 1);
-            (void)cgroup_rmdir_tree(path, cap);
-            path[len] = '\0';
-        }
-        closedir(d);
-    }
-    return rmdir(path);
-}
-
-static void cgroup_cleanup(void) {
-    if (cgroup_path[0] == '\0' || !cgroup_owned) return;
-
-    char full_path[512];
-    char kill_path[576];
-
-    int n = snprintf(full_path, sizeof(full_path), CGROUP_ROOT "%s",
-                     cgroup_path);
-    if (n < 0 || (size_t)n >= sizeof(full_path)) return;
-
-    /* Kill all processes in the cgroup — recursively, sub-cgroups
-     * included — via cgroup.kill (cgroup v2). cgroup_setup() verified the
-     * file was writable, so a failure here is worth a log line: it means
-     * descendants may outlive the teardown. */
-    n = snprintf(kill_path, sizeof(kill_path), "%s/cgroup.kill", full_path);
-    if (n < 0 || (size_t)n >= sizeof(kill_path)) return;
-    FILE *f = fopen(kill_path, "w");
-    if (!f) {
-        ERROR_LOG("cgroup_cleanup: open %s failed: %s", kill_path,
-                  strerror(errno));
-    } else if (fprintf(f, "1\n") < 0 || fclose(f) != 0) {
-        ERROR_LOG("cgroup_cleanup: write to %s failed: %s", kill_path,
-                  strerror(errno));
-    }
-
-    /* Poll for removal: the kernel needs a moment to reap the killed
-     * processes, usually well under a millisecond. Exponential backoff (1, 2,
-     * 4 ... 512 ms) keeps the common case fast — a fixed 100 ms sleep
-     * delayed MSG_CHILD_EXITED by 100 ms whenever the first rmdir raced the
-     * kill — and gives up after the same ~1 s total as before. */
-    int err = 0;
-    for (useconds_t delay_us = 1000; delay_us <= 512000; delay_us *= 2) {
-        if (cgroup_rmdir_tree(full_path, sizeof(full_path)) == 0 ||
-            errno == ENOENT) {
-            cgroup_owned = 0;
-            return;
-        }
-        err = errno;
-        if (err != EBUSY && err != ENOTEMPTY) break; /* real error */
-        usleep(delay_us);
-    }
-    if (err == EBUSY || err == ENOTEMPTY) {
-        /* Last attempt after the final sleep. */
-        if (cgroup_rmdir_tree(full_path, sizeof(full_path)) == 0 ||
-            errno == ENOENT) {
-            cgroup_owned = 0;
-            return;
-        }
-        err = errno;
-    }
-    ERROR_LOG("cgroup_cleanup: %s not removed: %s", full_path, strerror(err));
-}
-#else
-/* Fail closed: a cgroup the caller explicitly asked for cannot be set up
- * here, and silently running the child unconfined is worse than failing the
- * spawn (the BEAM already rejects :cgroup_path off Linux; this is the
- * backstop for a shepherd launched some other way). */
-static int cgroup_setup(pid_t child_pid) {
-    (void)child_pid;
-    if (cgroup_path[0] == '\0') return 0;
-    snprintf(cgroup_errmsg, sizeof(cgroup_errmsg),
-             "cgroup_setup: cgroups are only supported on Linux");
-    return -1;
-}
-static void cgroup_cleanup(void) {}
-#endif
-
 /* ---- Child exit observation and teardown ---- */
 
 /* Drain the non-blocking self-pipe. EAGAIN when already empty is expected. */
@@ -857,15 +583,14 @@ static void signal_group(pid_t child_pid, int sig) {
 /* Teardown signal: the group AND, if it left it, the leader. A leader that
  * moved itself into another group (setpgid(0, other)) is not reached by
  * kill(-pid) while its original group still has members, and signal_group's
- * fallback only fires on an empty group. The leader is signalled directly
- * only when it is no longer in its own group: one still in it already got
- * the group signal, and a second, separate SIGTERM makes some programs
- * (e.g. Go controller-runtime) skip their graceful shutdown. getpgid runs
- * after the group kill, so a leader in the group at that moment was
- * reached. child_pid is our unreaped child, so no recycled pid is hit. */
+ * fallback only fires on an empty group. For SIGTERM avoid a duplicate
+ * graceful-shutdown request. Group membership can change between kill and
+ * getpgid, so the final SIGKILL must address the leader unconditionally.
+ * Its pid cannot be reused: the shepherd has not reaped it. */
 static void signal_group_and_leader(pid_t child_pid, int sig) {
     (void)kill(-child_pid, sig);
-    if (getpgid(child_pid) != child_pid) (void)kill(child_pid, sig);
+    if (sig == SIGKILL || getpgid(child_pid) != child_pid)
+        (void)kill(child_pid, sig);
 }
 
 /* Reap child_pid after it was sent SIGKILL. Bounded — a child wedged in
@@ -995,16 +720,23 @@ struct command_buffer {
     size_t used;
 };
 
-/*
- * Read and dispatch BEAM commands. With hangup set (POLLHUP/POLLERR), keep
- * reading until EOF so commands the BEAM queued before closing — typically
- * CMD_KILL SIGKILL — are honoured before the teardown ladder runs. Returns
- * 1 while the BEAM is connected, 0 once it is gone.
- */
+/* The port may close while the UDS remains writable. Snapshot its backlog
+ * and cap work at 64 KiB so a live sender cannot postpone teardown. On a
+ * platform without a queue length, the nonblocking read still stops at EAGAIN. */
+static size_t shutdown_command_budget(int fd) {
+    const int limit = 64 * 1024;
+    int queued;
+    if (ioctl(fd, FIONREAD, &queued) != 0 || queued < 0 || queued > limit) return (size_t)limit;
+    return (size_t)queued;
+}
+
+/* Consume at most budget bytes, without waiting for missing frame bytes.
+ * Returns 0 on EOF/error; ordinary readiness gets one buffer per poll. */
 static int read_commands(int uds_fd, pid_t child_pid, int *stdin_w,
-                         struct command_buffer *cb, int hangup) {
-    for (;;) {
-        ssize_t n = read(uds_fd, cb->data + cb->used, sizeof(cb->data) - cb->used);
+                         struct command_buffer *cb, size_t budget) {
+    while (budget > 0) {
+        size_t space = sizeof(cb->data) - cb->used;
+        ssize_t n = read(uds_fd, cb->data + cb->used, space < budget ? space : budget);
         if (n > 0) {
             cb->used += (size_t)n;
             size_t consumed = handle_commands(child_pid, stdin_w, cb->data,
@@ -1013,15 +745,16 @@ static int read_commands(int uds_fd, pid_t child_pid, int *stdin_w,
                 memmove(cb->data, cb->data + consumed, cb->used - consumed);
             }
             cb->used -= consumed;
-            if (!hangup) return 1;
+            budget -= (size_t)n;
             continue;
         }
         if (n == 0) return 0; /* BEAM closed the socket */
         if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return !hangup;
-        if (!hangup) ERROR_LOG("read(uds) failed: %s", strerror(errno));
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 1;
+        ERROR_LOG("read(uds) failed: %s", strerror(errno));
         return 0;
     }
+    return 1;
 }
 
 /* The leader exited on its own: sweep what is left of its process group
@@ -1044,8 +777,8 @@ static int teardown(int uds_fd, pid_t child_pid, int report) {
     return -1;
 }
 
-/* Drain the BEAM port channel (fd 3). The BEAM writes only the token there,
- * so anything after it is discarded; EOF or an error means the port was
+/* Drain the BEAM port channel (fd 3). The token and optional cgroup permit
+ * were consumed during startup. Discard anything else; EOF means the port was
  * closed (BEAM death, or Port.close without the UDS going down). Returns 1
  * while the channel is open, 0 once it is gone. */
 static int port_channel_open(int port_fd) {
@@ -1110,7 +843,11 @@ static int event_loop(int uds_fd, pid_t child_pid, int *stdin_w, int port_fd) {
         }
         if (ur & (POLLIN | POLLHUP | POLLERR)) {
             int hangup = (ur & (POLLHUP | POLLERR)) != 0;
-            if (!read_commands(uds_fd, child_pid, stdin_w, &cb, hangup)) {
+            /* On a real hangup no more input can arrive: preserve all complete
+             * frames queued before EOF, including a last CMD_KILL. */
+            size_t budget = (ur & POLLHUP) ? SIZE_MAX :
+                            (hangup ? shutdown_command_budget(uds_fd) : sizeof(cb.data));
+            if (!read_commands(uds_fd, child_pid, stdin_w, &cb, budget) || hangup) {
                 DEBUG_LOG("BEAM connection lost, killing child %d", child_pid);
                 return teardown(uds_fd, child_pid, 1);
             }
@@ -1118,6 +855,8 @@ static int event_loop(int uds_fd, pid_t child_pid, int *stdin_w, int port_fd) {
 
         if (nfds == 3 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
             if ((fds[2].revents & POLLNVAL) || !port_channel_open(port_fd)) {
+                (void)read_commands(uds_fd, child_pid, stdin_w, &cb,
+                                    shutdown_command_budget(uds_fd));
                 DEBUG_LOG("BEAM port closed, killing child %d", child_pid);
                 return teardown(uds_fd, child_pid, 1);
             }
@@ -1287,16 +1026,15 @@ static void ensure_std_fds(void) {
     }
 }
 
-/* Read the handshake token from the BEAM before touching the UDS. The port
- * channel is private to the BEAM and this process. The BEAM unlinks the port
- * for this write, so a spawner killed before writing need not close fd 3:
- * bound the wait by the BEAM's own accept deadline instead of blocking
+/* Read the token or cgroup setup permit from the private port channel.
+ * The BEAM unlinks the port, so a spawner killed before writing need not
+ * close fd 3: bound the wait by the accept timeout instead of blocking
  * forever. Returns 0 on success, -1 after printing the reason. */
-static int read_token(char *token) {
+static int read_port_input(char *buf, size_t len, const char *what) {
     size_t got = 0;
     int64_t deadline = monotonic_ms();
     if (deadline >= 0) deadline += token_timeout_ms;
-    while (got < TOKEN_HEX_LEN) {
+    while (got < len) {
         if (term_signal != 0) {
             fprintf(stderr, "error: terminated by signal %d\n", (int)term_signal);
             return -1;
@@ -1310,21 +1048,21 @@ static int read_token(char *token) {
         int ready = poll(&pfd, 1, wait_ms);
         if (ready < 0) {
             if (errno == EINTR) continue;
-            perror("token poll");
+            perror("port poll");
             return -1;
         }
         if (ready == 0) {
-            fprintf(stderr, "error: timed out waiting for token\n");
+            fprintf(stderr, "error: timed out waiting for %s\n", what);
             return -1;
         }
-        ssize_t n = read(3, token + got, TOKEN_HEX_LEN - got);
+        ssize_t n = read(3, buf + got, len - got);
         if (n < 0) {
             if (errno == EINTR) continue;
-            perror("token read");
+            perror("port read");
             return -1;
         }
         if (n == 0) {
-            fprintf(stderr, "error: BEAM closed before sending token\n");
+            fprintf(stderr, "error: BEAM closed before sending %s\n", what);
             return -1;
         }
         got += (size_t)n;
@@ -1354,8 +1092,10 @@ static int install_signal_handlers(void) {
         perror("pipe");
         return -1;
     }
-    set_nonblocking(signal_pipe[0]);
-    set_nonblocking(signal_pipe[1]);
+    if (set_nonblocking(signal_pipe[0]) != 0 || set_nonblocking(signal_pipe[1]) != 0) {
+        perror("nonblocking signal pipe");
+        return -1;
+    }
 
     /* A launcher that blocked SIGCHLD would leave the event loop deaf to
      * the child's exit. */
@@ -1544,6 +1284,7 @@ static void child_close_extra_fds(void) {
 __attribute__((noreturn))
 static void child_prepare(const struct child_plan *p) {
     die_with_shepherd(p->shepherd_pid);
+    cgroup_child_close();
     close(p->uds_fd);
     close(signal_pipe[0]);
     close(signal_pipe[1]);
@@ -1706,10 +1447,45 @@ static int fork_child(struct spawn_state *s, struct child_plan *plan) {
     return pidfd;
 }
 
+/* A successful sendmsg is not a receipt. Give the BEAM one bounded wait
+ * to adopt the rights and accept the pid. Read exactly the commit byte;
+ * later commands can already be queued behind it. */
+static void await_handoff_ack(const struct spawn_state *s) {
+    const int timeout_ms = 10000;
+    int64_t deadline = monotonic_ms();
+    if (deadline >= 0) deadline += timeout_ms;
+    int spent = 0;
+    struct pollfd fds[] = {
+        {.fd = s->uds_fd, .events = POLLIN},
+        {.fd = signal_pipe[0], .events = POLLIN}
+    };
+    for (;;) {
+        check_terminated(s);
+        int ms = remaining_ms(deadline, timeout_ms, &spent);
+        if (ms <= 0) break;
+        int rc = poll(fds, 2, ms);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) break;
+        if (fds[1].revents) {
+            drain_signal_pipe();
+            check_terminated(s);
+        }
+        if (fds[0].revents) {
+            uint8_t byte;
+            ssize_t n = read(s->uds_fd, &byte, 1);
+            if (n == 1 && byte == CMD_HANDOFF_ACK) return;
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+                continue;
+            break;
+        }
+    }
+    fail_spawn(s, "FD handoff not acknowledged");
+}
+
 /*
  * Hand the parked child over: cgroup placement, FDs (+ pidfd), then
- * MSG_CHILD_STARTED, then the 'G' that lets it exec. A failure at any step
- * kills the child before it ever ran the command.
+ * MSG_CHILD_STARTED. Only CMD_HANDOFF_ACK authorises the 'G' gate release.
+ * Refusing or abandoning the descriptors must not run the command.
  */
 static void hand_off(struct spawn_state *s, int *fds, int nfds, int pidfd) {
     if (cgroup_setup(s->child_pid) != 0) fail_spawn(s, cgroup_errmsg);
@@ -1720,6 +1496,7 @@ static void hand_off(struct spawn_state *s, int *fds, int nfds, int pidfd) {
 
     if (send_child_started(s->uds_fd, s->child_pid) != 0) fail_spawn(s, NULL);
     s->started = 1;
+    await_handoff_ack(s);
 
     check_terminated(s);
     char go = 'G';
@@ -1846,7 +1623,7 @@ int main(int argc, char *argv[]) {
     if (install_signal_handlers() != 0) return 1;
 
     char token[TOKEN_HEX_LEN + 1] = {0};
-    if (opts.token_from_fd && read_token(token) != 0) return 1;
+    if (opts.token_from_fd && read_port_input(token, TOKEN_HEX_LEN, "token") != 0) return 1;
 
     int uds_fd = connect_and_authenticate(&opts, token);
     wipe(token, sizeof(token));
@@ -1854,6 +1631,18 @@ int main(int argc, char *argv[]) {
 
     int allow_execvp = apply_launch_context(uds_fd, &opts);
     if (allow_execvp < 0) return 1;
+
+    if (cgroup_path[0] != '\0') {
+        char permit;
+        if (opts.token_from_fd &&
+            (read_port_input(&permit, 1, "cgroup permit") != 0 || permit != 'C'))
+            return 1;
+        if (cgroup_prepare(cgroup_path, uds_fd) != 0) {
+            cgroup_cleanup();
+            send_error(uds_fd, cgroup_errmsg);
+            return 1;
+        }
+    }
 
     int stdin_w = -1;
     pid_t child_pid = (pty_mode == MODE_PTY)

@@ -21,7 +21,8 @@ defmodule NetRunner.Process.State do
     # status is delivered so it can never signal a reused OS pid.
     :watcher,
     operations: %Operations{},
-    awaiting_exit: [],
+    # One monitor per parked exit call, plus a cleanup timer for finite waits.
+    awaiting_exit: %{},
     stderr_mode: :consume,
     # Bounded tail of consumed stderr: only the most-recent
     # `stderr_tail_bytes` bytes are retained (the rest is drained and
@@ -44,10 +45,8 @@ defmodule NetRunner.Process.State do
     # yields so a retry pass over N parked writes queues one resume message,
     # not N.
     continue_writes_scheduled?: false,
-    # {path, inode} of the cgroup leaf this spawn created, or nil. Only
-    # consulted when the shepherd dies without reporting: the BEAM then
-    # removes the leaf itself, if it is still the same one.
-    cgroup: nil,
+    # The native cgroup guardian holds the UDS open until it finishes.
+    cgroup?: false,
     # pty: true. Gates set_window_size/3 (pipe mode has no terminal).
     pty_mode: false,
     # Yield budgets, always set by Process.init/1 (defaults live there;
@@ -75,13 +74,13 @@ defmodule NetRunner.Process.State do
           owner_ref: reference() | nil,
           watcher: pid() | nil,
           operations: Operations.t(),
-          awaiting_exit: [GenServer.from()],
+          awaiting_exit: %{reference() => {GenServer.from(), reference() | nil}},
           stderr_mode: :consume | :disabled,
           stderr_tail: {:queue.queue(binary()), non_neg_integer()},
           stderr_tail_bytes: non_neg_integer(),
           uds_carry: binary(),
           protocol_error?: boolean(),
-          cgroup: NetRunner.Process.Cgroup.leaf() | nil,
+          cgroup?: boolean(),
           pty_mode: boolean(),
           write_budget: pos_integer() | nil,
           stderr_drain_chunks: pos_integer() | nil,

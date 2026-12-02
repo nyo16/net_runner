@@ -23,7 +23,7 @@
 - (+) UDS doubles as the command/notification channel
 - (+) `POLLHUP` on UDS detects BEAM death
 - (-) More complex setup than named pipes
-- (-) Platform-specific: `SCM_RIGHTS` data format varies (binary vs list in OTP)
+- (-) Receiving installed descriptors needs a native ownership boundary (ADR-15)
 
 ## ADR-3: NIF + enif_select (vs Port-based I/O)
 
@@ -78,7 +78,7 @@ four mechanisms, and every doc counts them the same way:
    the accepted residual of ADR-16).
 4. **NIF owner monitor** — `io_resource_down` closes the BEAM's FDs.
 
-## ADR-6: Normal Schedulers for All NIFs
+## ADR-6: Normal Schedulers for Non-blocking Pipe I/O
 
 **Context**: Originally every NIF was marked `ERL_NIF_DIRTY_JOB_IO_BOUND`, on
 the theory that even a "non-blocking" read can briefly stall if the kernel has
@@ -91,19 +91,19 @@ Measured on an Apple M1 Max: ~30 ns for a normal-scheduler NIF versus
 data, one returning `EAGAIN` to re-arm `enif_select`), which capped stdout
 throughput at ~6 MiB/s against ~500 MiB/s for a plain `Port`.
 
-**Decision**: Run every NIF on a normal scheduler (flags `0`).
-
-This is sound because nothing in the NIF can block. `nif_create_fd` sets
-`O_NONBLOCK` and every fd originates from `pipe()`/`pipe2()` or `openpty()`,
-both of which honour it; readiness is delivered asynchronously by `enif_select`.
-`kill(2)`, `dup(2)`, `fcntl(2)` and `close(2)` are all bounded.
+**Decision**: Run the pipe and signal paths on normal schedulers (flags `0`).
+Native FD adoption checks the descriptor types and sets `O_NONBLOCK`; both
+pipe I/O and the nonblocking handoff `recvmsg` use `enif_select` for readiness.
+Creating the private socket directory is different: a filesystem `mkdir`
+can wait for storage. Run `nif_mkdir_private` on a dirty I/O scheduler, not
+on a normal scheduler. No per-chunk I/O takes this detour.
 
 **Consequences**:
 - (+) ~280x measured stdout throughput improvement, with no VM tuning required
-- (+) No dependence on dirty scheduler pool sizing (`+SDio`) or busy-wait
-  settings (`+sbwt`) for acceptable performance
-- (-) The non-blocking invariant is now load-bearing. `nif_create_fd` `fstat`s
-  the fd and rejects anything that is not a FIFO, socket or character device: a
+- (+) Pipe throughput does not depend on dirty scheduler pool sizing (`+SDio`)
+  or busy-wait settings (`+sbwt`)
+- (-) The non-blocking invariant is load-bearing. Native adoption `fstat`s
+  I/O fds and rejects anything that is not a FIFO, socket or character device: a
   regular file ignores `O_NONBLOCK` and would stall a normal scheduler. Do not
   remove that guard.
 - (-) `nif_read`/`nif_write` must report the work they did via
@@ -303,10 +303,11 @@ group.
 
 **Decision**: Every exit path observes the leader's exit with
 `waitid(P_PID, pid, …, WEXITED | WNOWAIT)` — which leaves it a zombie — then
-`kill(-pid, SIGKILL)` (direct-pid fallback), then reaps, then runs
-`cgroup_cleanup`, and only then sends `MSG_CHILD_EXITED` with the leader's
-real status. The teardown ladder always ends in that SIGKILL; a leader that
-exits on its own gets the sweep immediately, with no grace period.
+`kill(-pid, SIGKILL)`, then reaps, then runs `cgroup_cleanup`, and only
+then sends `MSG_CHILD_EXITED` with the leader's real status. The teardown
+ladder also SIGKILLs the unreaped leader directly: it may change groups
+concurrently. Graceful TERM is not sent twice to a leader still in its group.
+A leader that exits on its own gets the sweep immediately, with no grace period.
 
 **Consequences**:
 - (+) "Zero orphans" holds without cgroups, on Linux and macOS.
@@ -344,7 +345,12 @@ could get `ESRCH` against a live child — fatal on macOS, which has no
 **Decision**: The gate is unconditional, in pipe and PTY mode. Order: fork →
 child joins/creates its group, resets signals, blocks on the gate → parent
 (pipe mode) `setpgid(child, child)`; PTY mode waits for the child's `'R'`
-after `setsid()` → `cgroup_setup` → `send_fds` → `MSG_CHILD_STARTED` → `'G'`.
+after `setsid()` → `cgroup_setup` → `send_fds` → `MSG_CHILD_STARTED` →
+BEAM acknowledges adoption (`CMD_HANDOFF_ACK`) → `'G'`. Sending rights
+successfully only places them on a socket queue; it does not prove the
+receiver accepted them. One nonblocking NIF call receives, validates and adopts
+the complete batch (including the optional pidfd and local PTY duplicate).
+It returns only monitored resources, or closes every installed descriptor.
 Any failure before `'G'` closes the gate (the child `_exit(127)`s without
 exec), SIGKILLs and reaps it, then reports `MSG_ERROR`. On the BEAM side the
 orphan path (`kill_orphan/2`) sends a group SIGKILL by pgid, plus a pidfd
@@ -352,13 +358,13 @@ signal to the leader where a pidfd exists; no direct kill of the leader by
 pid number.
 
 **Consequences**:
-- (+) A spawn that returns an error never ran the command.
+- (+) A rejected or abandoned handoff **before the ACK** never ran the command.
+  After the ACK, exec is authorised. Losing the caller or its startup reply
+  then is an unknown outcome, **not** permission to retry a non-idempotent command.
 - (+) The child leads its group before anyone can signal it by group.
 - (+) One code path for cgroup and non-cgroup spawns.
-- (−) One extra pipe and two extra context switches on every spawn's
-  critical path, measured against the spawn-latency floor (Spawn Cost in
-  `architecture.md`) with `MIX_ENV=prod mix run bench/perf.exs` (≥ 3 runs,
-  medians; ~11% run-to-run noise).
+- (−) A gate pipe and an acknowledgement are on the spawn critical path;
+  compare spawn latency separately from pipe throughput.
 
 ## ADR-16: Hand a pidfd to the BEAM (Linux)
 
@@ -370,12 +376,13 @@ narrows that window.
 
 **Decision**: On Linux the shepherd calls `pidfd_open(child, 0)` right after
 `fork` and appends the pidfd as the optional last `SCM_RIGHTS` fd. The BEAM
-wraps it with `nif_create_fd/2` (owner monitor closes it), signals through
+adopts it with the other descriptors (owner monitor closes it), signals through
 `nif_pidfd_send_signal/2` whenever it would otherwise `kill(2)` the pid
 directly, and closes it as soon as the exit status arrives. `ESRCH` maps to
 `{:error, :not_running}`. Without a pidfd (macOS, kernels < 5.3, seccomp
 denying the syscall, any `pidfd_open` failure) both sides fall back to the
-old fd counts and the probe-then-kill path.
+probe-then-kill path. If only `pidfd_send_signal` is unavailable to the
+BEAM, native adoption discards the unusable pidfd.
 
 **Consequences**:
 - (+) Direct kills from the BEAM are race-free on Linux, even after the

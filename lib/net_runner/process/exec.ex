@@ -20,15 +20,13 @@ defmodule NetRunner.Process.Exec do
   1. Creates a UDS listener with a temp path
   2. Opens the shepherd via Port.open with :nouse_stdio
   3. Accepts the shepherd's UDS connection
-  4. Receives pipe FDs (plus, on Linux, the child's pidfd) via SCM_RIGHTS
-  5. Receives MSG_CHILD_STARTED with the OS pid (the shepherd lets the child
-     exec only after sending both)
-  6. Wraps FDs in NIF resources
+  4. Receives the child's descriptors directly into monitored NIF resources
+  5. Reads MSG_CHILD_STARTED and prepares the process state
+  6. Acknowledges adoption; only then may the shepherd release the exec gate
 
   Returns `{:ok, state}` or `{:error, reason}`.
   """
   def spawn_process(cmd, args, opts) do
-    owner = self()
     uds_path = uds_socket_path()
     pty_mode = Keyword.get(opts, :pty, false)
     token = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
@@ -48,7 +46,8 @@ defmodule NetRunner.Process.Exec do
              ),
            :ok <- cleanup_listener(listen_socket, uds_path) do
         # conn_socket and shepherd_port are now live — clean up on any failure
-        setup_after_connection(conn_socket, shepherd_port, owner, cmd, args, opts, pty_mode)
+        if opts[:cgroup_path], do: Cgroup.permit(shepherd_port)
+        setup_after_connection(conn_socket, shepherd_port, cmd, args, opts, pty_mode)
       end
 
     # On the happy path cleanup_listener removed the socket file. On any
@@ -271,45 +270,46 @@ defmodule NetRunner.Process.Exec do
     end
   end
 
-  defp setup_after_connection(conn_socket, shepherd_port, owner, cmd, args, opts, pty_mode) do
-    case handshake(conn_socket, owner, pty_mode) do
-      {:ok, os_pid, pipes, carry} ->
-        {:ok,
-         build_state(
-           {conn_socket, shepherd_port},
-           pipes,
-           os_pid,
-           carry,
-           {cmd, args, opts, pty_mode}
-         )}
+  defp setup_after_connection(conn_socket, shepherd_port, cmd, args, opts, pty_mode) do
+    deadline = accept_deadline()
+    connection = {conn_socket, shepherd_port}
+    launch = {cmd, args, opts, pty_mode}
 
+    with {:ok, pipes} <- receive_fds(conn_socket, pty_mode, deadline),
+         {:ok, state} <- finish_handoff(connection, pipes, launch, deadline) do
+      {:ok, state}
+    else
       {:error, reason} ->
-        safe_close_socket(conn_socket)
         safe_port_close(shepherd_port)
-        {:error, reason}
+        cleanup = if opts[:cgroup_path], do: Cgroup.await_cleanup(conn_socket), else: :ok
+        safe_close_socket(conn_socket)
+
+        case cleanup do
+          :ok -> {:error, reason}
+          {:error, cause} -> {:error, {:cgroup_cleanup_unconfirmed, reason, cause}}
+        end
     end
   end
 
-  # Receives FDs, reads MSG_CHILD_STARTED and wraps the FDs in NIF resources.
-  # Every step owns its cleanup: on failure no fd survives unwrapped.
-  defp handshake(conn_socket, owner, pty_mode) do
-    with {:ok, fds, iov_rest} <- receive_fds(conn_socket, pty_mode),
-         {:ok, os_pid, carry} <- extract_started_or_close(conn_socket, iov_rest, fds),
-         {:ok, pipes} <- wrap_fds(fds, owner, pty_mode) do
-      {:ok, os_pid, pipes, carry}
+  defp finish_handoff({socket, _port} = connection, pipes, launch, deadline) do
+    result =
+      with {:ok, os_pid} <- Protocol.recv_child_started(socket, deadline),
+           state = build_state(connection, pipes, os_pid, <<>>, launch),
+           :ok <- acknowledge(socket, deadline) do
+        {:ok, state}
+      end
+
+    if match?({:error, _}, result) do
+      for {_name, %Pipe{} = pipe} <- pipes, do: Pipe.close(pipe)
     end
+
+    result
   end
 
-  defp extract_started_or_close(conn_socket, iov_rest, fds) do
-    case Protocol.extract_child_started(conn_socket, iov_rest, @accept_timeout) do
-      {:ok, _os_pid, _carry} = ok ->
-        ok
-
-      {:error, _} = error ->
-        # FDs were received but never wrapped — close them or they leak for
-        # the lifetime of the VM.
-        Enum.each(fds, &Nif.nif_close_fd/1)
-        error
+  defp acknowledge(socket, deadline) do
+    case remaining_ms(deadline) do
+      0 -> {:error, :handoff_timeout}
+      timeout -> :socket.send(socket, Protocol.handoff_ack(), [], timeout)
     end
   end
 
@@ -335,7 +335,7 @@ defmodule NetRunner.Process.Exec do
       pty_mode: pty_mode,
       stderr_mode: stderr_mode,
       stderr_tail_bytes: Keyword.get(opts, :stderr_tail_bytes, 8_192),
-      cgroup: Cgroup.identify(Keyword.get(opts, :cgroup_path)),
+      cgroup?: not is_nil(opts[:cgroup_path]),
       uds_carry: carry,
       status: :running
     }
@@ -509,167 +509,56 @@ defmodule NetRunner.Process.Exec do
     end
   end
 
-  # Linux can mark received fds close-on-exec atomically (MSG_CMSG_CLOEXEC),
-  # so a concurrent fork (os:cmd, another port) never inherits them between
-  # recvmsg and nif_create_fd. Elsewhere nif_create_fd sets FD_CLOEXEC.
-  defp recvmsg_flags do
-    case :os.type() do
-      {:unix, :linux} -> [:cmsg_cloexec]
-      _ -> []
+  # The controlling process alone holds the accepted socket at this point:
+  # no other reader/closer races getopt + dup. OTP keeps its descriptor;
+  # recvmsg and enif_select operate exclusively on our monitored duplicate.
+  @doc false
+  def receive_fds(socket, pty_mode \\ false, deadline \\ accept_deadline()) do
+    with {:ok, borrowed} <- :socket.getopt(socket, {:otp, :fd}),
+         {:ok, receiver} <- Nif.nif_handoff_receiver(borrowed) do
+      try do
+        case receive_rights(receiver, pty_mode, deadline) do
+          :shepherd_error -> Protocol.recv_handoff_error(socket, deadline)
+          result -> result
+        end
+      after
+        Nif.nif_close(receiver)
+      end
     end
   end
 
-  @doc """
-  Receives file descriptors via SCM_RIGHTS.
+  defp remaining_ms(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
 
-  In pipe mode: 3 FDs (stdin_w, stdout_r, stderr_r).
-  In PTY mode: 1 FD (bidirectional master).
+  defp receive_rights(receiver, pty_mode, deadline) do
+    case Nif.nif_receive_fds(receiver, pty_mode) do
+      {:ok, {stdin, stdout, stderr, pidfd}} ->
+        {:ok,
+         %{
+           stdin: %Pipe{resource: stdin},
+           stdout: %Pipe{resource: stdout, eio_is_eof: pty_mode},
+           stderr: if(stderr, do: %Pipe{resource: stderr}),
+           pidfd: if(pidfd, do: %Pipe{resource: pidfd})
+         }}
 
-  On Linux the shepherd appends the child's pidfd as an optional trailing
-  fd, so 4 (pipe) or 2 (PTY) are accepted as well.
-
-  Returns `{:ok, fds, iov_rest}`.
-  """
-  def receive_fds(socket, pty_mode \\ false) do
-    case :socket.recvmsg(socket, 0, 0, recvmsg_flags(), @accept_timeout) do
-      {:ok, %{ctrl: ctrl, iov: iov}} ->
-        fds = extract_fds_from_ctrl(ctrl)
-        iov_data = IO.iodata_to_binary(iov)
-
-        iov_rest =
-          if byte_size(iov_data) > 0,
-            do: binary_part(iov_data, 1, byte_size(iov_data) - 1),
-            else: <<>>
-
-        base = Protocol.io_fd_count(pty_mode)
-
-        if length(fds) in [base, base + 1] do
-          {:ok, fds, iov_rest}
-        else
-          handle_fd_count_mismatch(socket, fds, iov_data)
+      :eagain ->
+        receive do
+          {:select, ^receiver, :undefined, :ready_input} ->
+            retry_receive(receiver, pty_mode, deadline)
+        after
+          remaining_ms(deadline) -> {:error, {:recvmsg_failed, :timeout}}
         end
 
-      {:error, reason} ->
-        {:error, {:recvmsg_failed, reason}}
+      {:error, :eintr} ->
+        retry_receive(receiver, pty_mode, deadline)
+
+      other ->
+        other
     end
   end
 
-  # Whatever arrived is unusable but real — close it or it leaks. Every
-  # pre-send_fds shepherd failure ("cgroup setup failed", "fork failed", ...)
-  # sends a bare MSG_ERROR frame in place of the SCM_RIGHTS filler byte, so
-  # the raw iov starts the frame. Surface that diagnostic instead of a
-  # misleading fd-count mismatch.
-  defp handle_fd_count_mismatch(socket, fds, iov_data) do
-    Enum.each(fds, &Nif.nif_close_fd/1)
-
-    case Protocol.recv_shepherd_error(socket, iov_data, @accept_timeout) do
-      {:ok, msg} -> {:error, {:shepherd_error, msg}}
-      :no_error -> {:error, {:unexpected_fd_count, length(fds)}}
-    end
+  defp retry_receive(receiver, pty_mode, deadline) do
+    if remaining_ms(deadline) > 0,
+      do: receive_rights(receiver, pty_mode, deadline),
+      else: {:error, {:recvmsg_failed, :timeout}}
   end
-
-  # On any failure every fd handed in is released: wrapped ones through their
-  # NIF resource, unwrapped ones via nif_close_fd. nif_create_fd's contract is
-  # that on error the caller retains ownership of the raw fd.
-  defp wrap_fds(fds, owner, pty_mode) do
-    {io_fds, pidfd_fd} = split_pidfd(fds, pty_mode)
-
-    case wrap_io_fds(io_fds, owner, pty_mode) do
-      {:ok, pipes} ->
-        {:ok, Map.put(pipes, :pidfd, wrap_pidfd(pidfd_fd, owner))}
-
-      {:error, _} = error ->
-        if pidfd_fd, do: Nif.nif_close_fd(pidfd_fd)
-        error
-    end
-  end
-
-  # The pidfd, when present, is always the last fd of the SCM_RIGHTS message.
-  defp split_pidfd(fds, pty_mode) do
-    case Enum.split(fds, Protocol.io_fd_count(pty_mode)) do
-      {io_fds, [pidfd_fd]} -> {io_fds, pidfd_fd}
-      {io_fds, []} -> {io_fds, nil}
-    end
-  end
-
-  # The pidfd is an optimisation (race-free direct kill), not a requirement:
-  # if it cannot be wrapped, close it and carry on without one.
-  defp wrap_pidfd(nil, _owner), do: nil
-
-  defp wrap_pidfd(fd, owner) do
-    case Pipe.new(fd, owner) do
-      {:ok, pipe} ->
-        pipe
-
-      {:error, _} ->
-        Nif.nif_close_fd(fd)
-        nil
-    end
-  end
-
-  defp wrap_io_fds([stdin_fd, stdout_fd, stderr_fd], owner, false) do
-    with {:ok, stdin} <- wrap_or_close(stdin_fd, owner, [], [stdout_fd, stderr_fd]),
-         {:ok, stdout} <- wrap_or_close(stdout_fd, owner, [stdin], [stderr_fd]),
-         {:ok, stderr} <- wrap_or_close(stderr_fd, owner, [stdin, stdout], []) do
-      {:ok, %{stdin: stdin, stdout: stdout, stderr: stderr}}
-    end
-  end
-
-  defp wrap_io_fds([master_fd], owner, true) do
-    # PTY: single bidirectional FD. Dup it so stdin and stdout
-    # have independent NIF resources that can be closed separately.
-    with {:ok, write_fd} <- dup_or_close(master_fd),
-         {:ok, stdout} <- wrap_or_close(master_fd, owner, [], [write_fd]),
-         {:ok, stdin} <- wrap_or_close(write_fd, owner, [stdout], []) do
-      {:ok, %{stdin: stdin, stdout: %{stdout | eio_is_eof: true}, stderr: nil}}
-    end
-  end
-
-  # Wraps `fd`; on failure releases *everything* — already-wrapped pipes via
-  # their NIF resource, `fd` and the still-raw fds via nif_close_fd — so
-  # wrap_io_fds's on-error contract (no fd survives) holds at every step.
-  # nif_create_fd's contract is that on error the caller retains ownership
-  # of the raw fd.
-  defp wrap_or_close(fd, owner, wrapped_pipes, raw_fds) do
-    case Pipe.new(fd, owner) do
-      {:ok, _pipe} = ok ->
-        ok
-
-      {:error, _} = error ->
-        Enum.each(wrapped_pipes, &Pipe.close/1)
-        Enum.each([fd | raw_fds], &Nif.nif_close_fd/1)
-        error
-    end
-  end
-
-  defp dup_or_close(master_fd) do
-    case Nif.nif_dup_fd(master_fd) do
-      {:ok, _write_fd} = ok ->
-        ok
-
-      {:error, _} = error ->
-        Nif.nif_close_fd(master_fd)
-        error
-    end
-  end
-
-  # FDs come as raw binary: native-endian 32-bit ints
-  defp extract_fds_from_ctrl(ctrl_msgs) do
-    Enum.flat_map(ctrl_msgs, fn
-      %{type: :rights, data: fds} when is_list(fds) ->
-        fds
-
-      %{type: :rights, data: bin} when is_binary(bin) ->
-        decode_native_int32s(bin)
-
-      _ ->
-        []
-    end)
-  end
-
-  defp decode_native_int32s(<<fd::native-signed-32, rest::binary>>) do
-    [fd | decode_native_int32s(rest)]
-  end
-
-  defp decode_native_int32s(<<>>), do: []
 end

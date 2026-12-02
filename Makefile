@@ -122,7 +122,7 @@ esc = $(subst $(space),\$(space),$(1))
 SHEPHERD = $(PRIV_DIR)/shepherd
 NIF_LIB = $(PRIV_DIR)/net_runner_nif$(NIF_EXT)
 
-SHEPHERD_SRC = $(C_SRC_DIR)/shepherd.c
+SHEPHERD_SRC = $(C_SRC_DIR)/shepherd.c $(C_SRC_DIR)/cgroup.c
 NIF_SRC = $(C_SRC_DIR)/net_runner_nif.c
 
 HEADERS = $(C_SRC_DIR)/protocol.h $(C_SRC_DIR)/utils.h
@@ -145,10 +145,9 @@ $(call esc,$(PRIV_DIR)):
 
 $(call esc,$(SHEPHERD)) $(call esc,$(NIF_LIB)): | $(call esc,$(PRIV_DIR))
 
-# Each binary has one source file, so each rule compiles and links it in one
-# command; there are no intermediate objects.
-$(call esc,$(SHEPHERD)): $(SHEPHERD_SRC) $(HEADERS)
-	$(CC) $(SHEPHERD_CFLAGS) $(SHEPHERD_LDFLAGS) $(LDFLAGS) -o "$@" $<
+# Compile and link in one command; there are no intermediate objects.
+$(call esc,$(SHEPHERD)): $(SHEPHERD_SRC) $(C_SRC_DIR)/cgroup.h $(HEADERS)
+	$(CC) $(SHEPHERD_CFLAGS) $(SHEPHERD_LDFLAGS) $(LDFLAGS) -o "$@" $(SHEPHERD_SRC)
 
 $(call esc,$(NIF_LIB)): $(NIF_SRC) $(HEADERS)
 	$(CC) $(NIF_CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -o "$@" $<

@@ -40,17 +40,22 @@ sequenceDiagram
     S->>B: Connect to UDS
     S->>B: token echoed back (32 bytes, first UDS frame)
     B->>B: Verify token (+ peer uid where supported)
+    opt Linux cgroup requested
+        B->>S: 'C' setup permit via fd 3
+        S->>S: fork guardian; receive migration fd for its pinned leaf
+    end
     S->>C: fork()
     C->>C: die_with_shepherd, setpgid(0,0) / setsid(), reset signals
     C-->>S: 'R' (PTY: session set up)
     C->>C: block on exec gate
     S->>S: setpgid(child, child) (pipe mode), pidfd_open (Linux)
-    S->>S: cgroup_setup (if requested)
+    S->>S: migrate gated child through guardian's cgroup.procs fd (if requested)
     S->>B: sendmsg(SCM_RIGHTS: stdin_w, stdout_r, stderr_r [, pidfd])
     S->>B: MSG_CHILD_STARTED(pid)
+    B->>B: recvmsg directly into monitored NIF resources; accept pid
+    B->>S: CMD_HANDOFF_ACK
     S->>C: 'G' (release the gate)
     C->>C: execvp(command)
-    B->>B: NIF: create_fd(stdin), create_fd(stdout), create_fd(stderr) [, create_fd(pidfd)]
 
     loop I/O
         B->>B: NIF read/write on FDs (enif_select)
@@ -62,12 +67,12 @@ sequenceDiagram
     S->>S: exit(0)
 ```
 
-The command is exec'd only after the shepherd has sent the BEAM its fds and pid. On any
-shepherd-side failure before the `'G'` byte (cgroup setup, `sendmsg`, the
-`MSG_CHILD_STARTED` write) the shepherd closes the gate — the child
-`_exit(127)`s without exec — SIGKILLs and reaps it, and only then reports
-`MSG_ERROR`. A failed spawn therefore never ran the command, so retrying
-it cannot run it twice (ADR-15).
+The command cannot exec until the BEAM has adopted the descriptors, read the
+pid and acknowledged the handoff. If the receiver rejects the descriptors,
+exits or times out without acknowledging, the shepherd closes the gate, kills
+and reaps the parked child without running the command. Once the ACK is sent,
+loss of the caller's reply does not establish that the command never ran
+(ADR-15).
 
 The child also leads its own process group before the BEAM hears of it: in
 pipe mode both the child (`setpgid(0, 0)`) and the shepherd
@@ -131,9 +136,9 @@ consequence callers can see: background jobs in the child's group die with
 it; a job meant to outlive the command must `setsid` itself.
 
 **Exit frame after cleanup.** `MSG_CHILD_EXITED` is sent only after the group
-sweep, the reap and `cgroup_cleanup`, so when `await_exit/2` returns the
-cgroup leaf is already gone and an immediate respawn on the same
-`:cgroup_path` (a `Daemon` restart) cannot hit "already exists". Failure
+sweep, the reap and `cgroup_cleanup`. A same-path respawn after `await_exit/2`
+does not race its predecessor's cleanup. This orders the removal *attempt*;
+it does not override a kernel refusal (see [cgroup Support](#cgroup-support-linux-only)). Failure
 paths (a `poll()` error, a lost exit frame) report the reaped status whenever
 the UDS is still usable instead of leaving the BEAM to `killpg` a reaped,
 recyclable pgid.
@@ -172,7 +177,7 @@ covers resources that were never selected on.
 
 **Threat model.** These layers contain crashing, buggy or careless children.
 A child that is adversarial *and* runs under the BEAM's uid can SIGSTOP or
-SIGKILL its shepherd, leave its cgroup leaf, ptrace the shepherd (Yama
+SIGKILL its shepherd and guardian, ptrace the shepherd (Yama
 permitting) or signal the BEAM; containing it needs a separate uid or a
 user+cgroup namespace. Within that model the shepherd is non-dumpable on
 Linux (`PR_SET_DUMPABLE(0)`), so its memory and environment are not readable
@@ -188,9 +193,9 @@ All I/O goes through the NIF using `enif_select`, which integrates with the BEAM
 2. **Write**: NIF attempts `write(fd)`. Handles partial writes by retrying until `EAGAIN`, then parks.
 3. **Ready notification**: BEAM sends `{:select, resource, ref, :ready_input/:ready_output}` to the GenServer, which retries parked operations.
 
-All NIF functions run on **normal** schedulers. Every fd is set to `O_NONBLOCK`
-by `nif_create_fd`, so every syscall is bounded and a dirty-scheduler handoff
-would be pure overhead — see ADR-6 in `decisions.md` for the measurements.
+Pipe reads and writes run on **normal** schedulers. Native adoption configures
+the received I/O descriptors as nonblocking. The private socket directory's
+`mkdir` can wait for filesystem I/O and runs on a dirty I/O scheduler (ADR-6).
 `nif_read`/`nif_write` call `enif_consume_timeslice` in proportion to the bytes
 they moved.
 
@@ -249,7 +254,7 @@ When `pty: true` is passed:
   waits for the child's `'R'` byte after `setsid()` before reporting it
 - Single bidirectional master FD is sent via SCM_RIGHTS (followed by the
   pidfd on Linux)
-- BEAM dups the FD for independent stdin/stdout NIF resources
+- The receiving NIF duplicates the master before returning; stdin and stdout have independent monitored lifetimes
 - `set_window_size/3` sends `CMD_SET_WINSIZE` to shepherd, which calls `ioctl(TIOCSWINSZ)`
 
 ## Working Directory
@@ -290,46 +295,61 @@ See ADR-11 and ADR-12 in `decisions.md`.
 
 ## cgroup Support (Linux Only)
 
-When `cgroup_path:` is set (a binary under the `net_runner/` prefix, < 256
-bytes, no NUL; an unprefixed path is placed under `net_runner/` with a
-once-per-VM deprecation warning until 2.0):
-- Shepherd creates any missing ancestors (`net_runner/` and intermediate
-  components, `mkdir 0755`, `EEXIST` tolerated so sibling spawns do not race)
-  and never tears them down. Failure to create one is its own spawn error —
-  `"cgroup_setup: cannot create parent cgroup net_runner: Permission denied"`
-  on a non-delegated root
-- Shepherd creates the leaf `/sys/fs/cgroup/{path}` (`mkdir 0700`). A
-  pre-existing leaf is a spawn error — `{:error, {:shepherd_error,
-  "cgroup_setup: … already exists; teardown would not be owned"}}` — because
-  the shepherd only tears down what it created
-- Requires `cgroup.kill` (Linux ≥ 5.14) to be writable in the new leaf;
-  otherwise the spawn fails closed, since without it descendants that leave
-  the child's process group could outlive teardown
-- Moves the child PID to `cgroup.procs` *before* the child `execvp`s (the
-  child blocks on a sync pipe until the migration is confirmed); any
-  migration failure fails the spawn with the shepherd's diagnostic
-- Leaves sub-cgroup creation allowed (container runtimes and harnesses
-  nest cgroups); teardown removes them instead
-- On cleanup writes `1` to `cgroup.kill` (failure is logged to the
-  shepherd's stderr) and removes the directory, recursively removing any
-  sub-cgroups first; giving up is logged. Cleanup finishes before
-  `MSG_CHILD_EXITED` is sent
-- An existing ancestor component that holds live processes is refused
-  (`"cgroup_setup: parent cgroup … has live processes (nested
-  cgroup_path)"`): it is another spawn's live leaf, and that leaf's recursive
-  teardown `cgroup.kill` would kill the nested child. An ancestor whose
-  `cgroup.procs` cannot be read is refused too (fail-closed)
-- If the shepherd itself dies without reporting (SIGKILL, OOM), the BEAM
-  finishes its job: `Cgroup.remove_orphaned_leaf/1` writes `cgroup.kill` in
-  the leaf and removes it, sub-cgroups first (bounded backoff, ~1 s; a
-  failure is logged), so the path stays reusable
-- Linux only: off Linux, `cgroup_path:` (like `no_new_privs: true`) raises
-  `ArgumentError` rather than running the child unconfined
+`cgroup_path:` selects a cgroup v2 leaf under `/sys/fs/cgroup/net_runner/`.
+The relative option is shorter than 256 bytes and cannot contain NUL. Until
+2.0, unprefixed names acquire the `net_runner/` prefix with a once-per-VM
+deprecation warning. Off Linux, requesting isolation raises `ArgumentError`.
+
+**Creation belongs to a native guardian, not the command or BEAM.** Only for
+a cgroup spawn, after accepting the authenticated UDS and closing its
+listener, the BEAM sends `C` on the private fd-3 port channel. This is a
+permit, not another round trip: it ensures no leaf is created on an accept
+failure, when the BEAM has no connection on which to await cleanup. The
+shepherd waits at most the token timeout (normally 10 s) for the permit.
+It then forks a guardian *before* forking the command. Missing shared
+ancestors are created with mode 0755 and left intact. Only a new leaf
+(`mkdirat`, mode 0700) is accepted; an existing leaf fails the spawn with
+`"already exists; teardown would not be owned"`. Unreadable, populated, or
+already-owned ancestors fail closed, including a nested path under a spawn
+whose command has not yet been placed. The guardian pins the parent, leaf
+and writable `cgroup.kill` (Linux ≥ 5.14), then passes the open `cgroup.procs`
+to the shepherd over a private socketpair. The shepherd migrates its own
+unreaped child through that fd before releasing the exec gate. The command
+closes the migration and guardian fds before waiting on the gate.
+
+**Cleanup uses the original directory.** Closing the private socket starts
+cleanup, including on shepherd SIGKILL during setup. The guardian writes to
+its pinned `cgroup.kill` to reach descendants outside the leader's process
+group. It visits sub-cgroups using directory-relative opens of raw filename
+bytes (`openat2`, no symlinks or mount crossings), not concatenated paths.
+It retries busy removals with bounded exponential backoff (~1 s) and logs
+failure. Linux cannot `unlinkat` a directory by fd alone: the final `rmdir`
+checks its still-pinned device/inode under the same parent-directory lock
+that NetRunner takes when creating a leaf. A missing or replaced name is
+not removed. This is coordination among NetRunner spawns in a trusted
+delegation, **not** protection against an administrator or a hostile process
+of the same uid mutating the hierarchy between the check and `unlinkat`,
+preventing cleanup, or killing the guardian.
+An exit frame or guardian EOF fences the attempt, not its success: a task
+stuck in uninterruptible kernel sleep, revoked permissions, or another
+kernel error can leave a leaf behind. Such failures go to native stderr;
+another spawn will still refuse to adopt a leftover leaf.
+
+On ordinary completion the shepherd reaps its guardian before reporting
+spawn failure or `MSG_CHILD_EXITED`. On abnormal death the guardian's idle
+copy of the authenticated UDS stays open until cleanup finishes: the BEAM
+waits for EOF before settling an orphan or failed handoff. If the peer is
+wedged and EOF cannot be confirmed within 10 s, it logs that the cleanup is
+unconfirmed; a failed handoff returns `:cgroup_cleanup_unconfirmed` with the
+original error and the wait failure. It never stats a path after the handoff
+and guesses who owns it. If the BEAM itself dies, the normal shepherd
+death-detection ladder and guardian socket still work; no BEAM process is
+needed to remove the leaf.
 
 ## Parallelism Model
 
 Every NetRunner process is fully independent:
 - Each command gets its own shepherd process, pipe FDs, and GenServer
-- NIF functions run on the normal scheduler pool; no dirty-scheduler queue to contend for
+- Hot pipe I/O runs on normal schedulers without queuing for a dirty scheduler
 - `enif_select` integrates with BEAM's epoll/kqueue — handles thousands of concurrent FDs
 - No global lock, no shared process manager

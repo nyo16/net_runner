@@ -156,12 +156,45 @@ defmodule NetRunner.ShepherdHardeningTest do
 
       eventually(fn -> not os_pid_alive?(os_pid) end, 1_500)
     end
+
+    test "port EOF honours a queued kill beyond the first command buffer" do
+      {:ok, pid} = Proc.start("sleep", ["100"], kill_timeout: 200)
+      on_exit(fn -> Proc.stop(pid) end)
+      %{uds_socket: socket, shepherd_port: port, os_pid: os_pid} = :sys.get_state(pid)
+      shepherd = to_string(parent_pid!(os_pid))
+      {_, 0} = System.cmd("kill", ["-STOP", shepherd])
+
+      try do
+        # Queue harmless CLOSE_STDIN frames, then SIGKILL. Without the port-EOF
+        # drain only one buffer is dispatched and the TERM ladder returns 143.
+        :ok = :socket.send(socket, [:binary.copy(<<2>>, 256), <<1, 9>>])
+        Port.close(port)
+      after
+        System.cmd("kill", ["-CONT", shepherd])
+      end
+
+      assert {:ok, 137} = Proc.await_exit(pid, 3_000)
+      eventually(fn -> not os_pid_alive?(os_pid) end)
+    end
+  end
+
+  # start/3 returns once the BEAM has acknowledged the handoff; the shepherd
+  # opens the exec gate only after reading that ACK. A termination signal that
+  # reaches the shepherd in between aborts the spawn (the parked child reports
+  # 127 or 137 and never runs; see handoff_test.exs), which is correct but is
+  # not the teardown ladder. The command's own output proves it is past the
+  # gate. `exec` keeps `sleep` as the group leader the ladder signals.
+  defp start_past_exec_gate(opts) do
+    with {:ok, pid} <- Proc.start("sh", ["-c", "echo ready; exec sleep 100"], opts) do
+      assert {:ok, "ready\n"} = Proc.read(pid)
+      {:ok, pid}
+    end
   end
 
   describe "H4: termination signals to the shepherd run the teardown ladder" do
     test "TERM, INT, HUP and QUIT to the shepherd deliver the child's real exit status" do
       for signal <- ~w(TERM INT HUP QUIT) do
-        {:ok, pid} = Proc.start("sleep", ["100"], kill_timeout: 1_000)
+        {:ok, pid} = start_past_exec_gate(kill_timeout: 1_000)
         os_pid = Proc.os_pid(pid)
         shepherd = parent_pid!(os_pid)
 
@@ -181,7 +214,7 @@ defmodule NetRunner.ShepherdHardeningTest do
     test "SIGTERM to the shepherd removes the cgroup leaf before the exit frame" do
       {path, full} = cgroup_leaf("h4")
 
-      case Proc.start("sleep", ["100"], cgroup_path: path, kill_timeout: 1_000) do
+      case start_past_exec_gate(cgroup_path: path, kill_timeout: 1_000) do
         {:ok, pid} ->
           shepherd = parent_pid!(Proc.os_pid(pid))
           System.cmd("kill", ["-TERM", to_string(shepherd)])

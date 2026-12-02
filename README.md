@@ -439,7 +439,9 @@ Isolate child processes in a cgroup v2 hierarchy for resource control:
 )
 ```
 
-The shepherd creates the cgroup directory (and its `net_runner/` parent if missing), moves the child into it *before* `execvp`, and cleans up on exit (kills all processes via `cgroup.kill`, then removes the leaf — including any sub-cgroups — before the exit status is reported, so an immediate respawn on the same path succeeds; the shared parent is left in place). Spawns fail closed with `{:error, {:shepherd_error, msg}}` when the parent or leaf cannot be created, the leaf already exists, the migration is refused, `cgroup.kill` (Linux ≥ 5.14) is unavailable, or an existing parent component of the path holds live processes. If the shepherd itself is killed (SIGKILL, OOM), the BEAM kills and removes the leaf, so the path stays reusable.
+With `:cgroup_path`, a separate native guardian creates the leaf and keeps its directory and `cgroup.kill` descriptors open. The shepherd moves the child into the leaf **before exec**. On exit, or if the shepherd dies during setup or execution, the guardian kills the owned subtree and removes its directories. It never reopens a successor’s leaf to signal its processes. Shared parent directories remain. Under normal kernel operation the exit reply follows cleanup, so the same path is immediately reusable.
+
+Setup fails closed with `{:error, {:shepherd_error, msg}}` if the leaf already exists, a parent is owned or populated, creation or migration fails, or the required cgroup v2 operations are unavailable. This is lifecycle management, not isolation from a hostile administrator or another program with write access to the delegated hierarchy. See [cgroup ownership and limits](docs/architecture.md#cgroup-support-linux-only).
 
 `cgroup_path` values must not nest: `net_runner/a/b` while a spawn is live in `net_runner/a` is refused, because `a`'s teardown `cgroup.kill` is recursive and would kill the nested child.
 
@@ -587,7 +589,7 @@ BEAM Process (NetRunner.Process GenServer)
     |     |-- fork() → child (own process group, clean signal state,
     |     |            parked on an exec gate)
     |     |-- Passes pipe FDs (+ a pidfd on Linux) to BEAM via UDS + SCM_RIGHTS,
-    |     |   reports the pid, then releases the gate → execvp
+    |     |   reports the pid and waits for BEAM's adoption ACK before exec
     |     |-- poll() loop: watches UDS + port channel (fd 3) + signal pipe
     |     |     (SIGCHLD, SIGTERM/INT/HUP/QUIT)
     |     |-- BEAM dies (UDS POLLHUP, or fd-3 EOF/HUP) or shepherd is told to stop
@@ -666,7 +668,8 @@ I/O after that is limited by the pipe, not by NetRunner. Reads are sized at
 exactly one pipe buffer (65 536 bytes); see ADR-9 in
 [Decisions](docs/decisions.md) before changing that constant.
 
-Every NIF call is a bounded, non-blocking syscall on a normal scheduler.
+Pipe reads and writes use bounded, non-blocking calls on normal schedulers.
+Creating the private socket directory runs on a dirty I/O scheduler.
 Readiness comes from `enif_select`, integrated with BEAM's epoll/kqueue, so an
 idle process costs nothing. NetRunner used to run these calls on dirty IO
 schedulers; each call then paid a scheduler handoff, which on a machine whose

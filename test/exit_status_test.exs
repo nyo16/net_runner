@@ -8,13 +8,9 @@ defmodule NetRunner.ExitStatusTest do
 
   @echo System.find_executable("echo") || raise("these tests require `echo`")
 
-  # The shepherd writes three separate segments into a SOCK_STREAM: the 1-byte
-  # SCM_RIGHTS filler, MSG_CHILD_STARTED, and later MSG_CHILD_EXITED. A child
-  # that exits before the BEAM's recvmsg gets all three coalesced into one
-  # read, so the exit status arrives *inside* the spawn handshake. Dropping
-  # that tail used to strand every fast command on the 5 s force-exit timeout
-  # and report a synthetic 137 instead of the real status.
-  describe "fast-exiting children (coalesced MSG_CHILD_EXITED)" do
+  # Fast exits used to be lost when the FD receive discarded coalesced
+  # frames. The exec gate now holds the child until after adoption.
+  describe "fast-exiting children" do
     test "reports the real exit status, not a synthetic 137" do
       assert {"hi\n", 0} = NetRunner.run([@echo, "hi"])
     end
@@ -136,8 +132,7 @@ defmodule NetRunner.ExitStatusTest do
 
   # The wire path of a spawn-stage shepherd failure: the shepherd replaces the
   # expected SCM_RIGHTS payload with a bare MSG_ERROR frame on the UDS. A real
-  # socket pair (not a parse-level call) covers receive_fds's recvmsg path and
-  # the fd-count-mismatch fallback that recovers the diagnostic.
+  # socket pair covers both the native recvmsg and length-prefixed diagnostic.
   describe "receive_fds/2 shepherd MSG_ERROR" do
     alias NetRunner.Process.Exec
 
@@ -150,47 +145,30 @@ defmodule NetRunner.ExitStatusTest do
       assert {:error, {:shepherd_error, ^msg}} = Exec.receive_fds(beam_side)
     end
 
-    test "recv_shepherd_error completes a frame split across reads" do
+    test "reads exactly one start frame and leaves following bytes for the command loop" do
       {beam_side, shepherd_side} = uds_pair()
+      exited = <<0x81, 3::big-32>>
+      :ok = :socket.send(shepherd_side, <<0x80, 42::big-32, exited::binary>>)
+      deadline = System.monotonic_time(:millisecond) + 1_000
 
-      msg = "cgroup setup failed"
-      frame = <<0x82, byte_size(msg)::big-unsigned-16, msg::binary>>
-      # 5 bytes is what read_child_started_from_socket would have consumed:
-      # the opcode, the length, and the first two message bytes.
-      {head, rest} = :erlang.split_binary(frame, 5)
-
-      # The remainder is on the wire BEFORE the call, so completion is
-      # deterministic — no sleep-based race with the recv.
-      :ok = :socket.send(shepherd_side, rest)
-
-      assert {:ok, ^msg} = Protocol.recv_shepherd_error(beam_side, head, 1_000)
+      assert {:ok, 42} = Protocol.recv_child_started(beam_side, deadline)
+      assert {:ok, ^exited} = :socket.recv(beam_side, 5, [], 1_000)
     end
 
-    test "extract_child_started handles every handshake shape" do
-      cases = [
-        # {name, buffer already read, bytes sent afterwards (nil = close), expected}
-        {"split MSG_CHILD_STARTED (A-15)", <<0x80, 0, 0>>, <<0, 42>>, {:ok, 42, <<>>}},
-        {"MSG_CHILD_STARTED read from the socket", <<>>, <<0x80, 0, 0, 0, 7, 0x81>>,
-         {:ok, 7, <<0x81>>}},
-        {"child exited immediately", <<>>, <<0x81, 0, 0, 0, 3>>,
-         {:error, {:child_exited_immediately, 3}}},
-        {"split MSG_ERROR", <<0x82, 0, 5, "he">>, "llo", {:error, {:shepherd_error, "hello"}}},
-        {"MSG_ERROR whose remainder never arrives", <<0x82, 0, 5, "he">>, nil,
-         {:error, {:unexpected_message, <<0x82, 0, 5, "he">>}}},
-        {"unknown opcode", <<>>, <<0x7F, 0, 0, 0, 0>>,
-         {:error, {:unexpected_message, <<0x7F, 0, 0, 0, 0>>}}},
-        {"peer closed before any frame", <<>>, nil, {:error, {:recv_failed, :closed}}}
-      ]
-
-      for {name, buffer, sent, expected} <- cases do
+    test "reports errors, truncated frames, early exits and unknown opcodes during handoff" do
+      for {bytes, expected} <- [
+            {<<0x82, 5::big-16, "hello">>, {:shepherd_error, "hello"}},
+            {<<0x82, 5::big-16, "he">>, {:recv_failed, :closed}},
+            {<<0x80, 0, 0>>, {:recv_failed, :closed}},
+            {<<0x81, 3::big-32>>, {:child_exited_immediately, 3}},
+            {<<0x7F>>, {:unexpected_message, <<0x7F>>}}
+          ] do
         {beam_side, shepherd_side} = uds_pair()
+        :ok = :socket.send(shepherd_side, bytes)
+        :ok = :socket.shutdown(shepherd_side, :write)
+        deadline = System.monotonic_time(:millisecond) + 1_000
 
-        case sent do
-          nil -> :socket.close(shepherd_side)
-          bytes -> :ok = :socket.send(shepherd_side, bytes)
-        end
-
-        assert Protocol.extract_child_started(beam_side, buffer, 1_000) == expected, name
+        assert {:error, ^expected} = Protocol.recv_child_started(beam_side, deadline)
       end
     end
   end
