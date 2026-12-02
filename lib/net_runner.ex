@@ -123,6 +123,12 @@ defmodule NetRunner do
       connection within 10 s.
     * `{:error, {:accept_aborted, reason}}` - the spawn's UDS listener was
       torn down while waiting for the shepherd.
+    * `{:error, :handoff_timeout}` or `{:error, {:recvmsg_failed, reason}}` -
+      the descriptor handoff from the shepherd did not complete within 10 s.
+      The command was not run.
+    * `{:error, {:cgroup_cleanup_unconfirmed, reason, cause}}` - a
+      `:cgroup_path` spawn failed with `reason`, and the removal of its
+      cgroup could not be confirmed (`cause`).
 
   ## Examples
 

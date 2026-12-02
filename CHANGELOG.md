@@ -6,6 +6,46 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Native hardening of spawn, I/O and teardown (plan in #38; #39–#44). The
+shepherd wire protocol gained a frame; the shepherd and the library always
+ship together, so there is nothing to migrate.
+
+### Changed
+
+- **The command execs only after the BEAM holds its descriptors.** The
+  shepherd now waits for a new `CMD_HANDOFF_ACK` frame before opening the exec
+  gate, and the BEAM sends it only once the pipe/PTY descriptors (and the
+  pidfd) are adopted and the pid is accepted. A spawn that fails before the
+  ACK never ran the command. `NetRunner.Process.start/3` returns once the ACK
+  is sent, which can be just before the `exec`: a termination signal that
+  reaches the shepherd in that window aborts the spawn, and the process
+  reports exit status 127 or 137 with the reason in `stats/1`
+  `:shepherd_error`. A handoff the BEAM cannot complete within 10 s returns
+  `{:error, :handoff_timeout}` or `{:error, {:recvmsg_failed, :timeout}}`.
+- **A native guardian process owns each `:cgroup_path` leaf.** It creates the
+  leaf before the command is forked, keeps the directory and `cgroup.kill`
+  open, and removes the subtree when the shepherd exits or dies. The BEAM no
+  longer looks the path up again to clean up after a shepherd crash. This
+  costs one extra process per cgroup spawn (about 0.4 ms on a warm
+  `/bin/true`, 1.74 → 2.11 ms on Linux x86_64); spawns without
+  `:cgroup_path` are unaffected. A failed handoff whose cleanup cannot be
+  confirmed within 10 s returns
+  `{:error, {:cgroup_cleanup_unconfirmed, reason, cause}}`. Cleanup remains
+  best effort against kernel errors and is coordination between NetRunner
+  spawns, not protection from another writer in the same hierarchy (see
+  `docs/architecture.md`).
+- **Consumed stderr is final when the exit is reported.** At exit the
+  `Process` reads the stderr bytes buffered at that moment and closes its end
+  of the pipe, so `stderr_tail/1` and `stats/1` are complete when
+  `await_exit/2` returns. Bytes a surviving descendant writes to an inherited
+  stderr afterwards are no longer collected, and can no longer delay the
+  exit reply. `stderr: :disabled` at the `Process` level still leaves the
+  pipe to the caller.
+- **`NetRunner.Process.await_exit/2` finite timeouts** must be in
+  `0..4_294_967_295` ms; a larger value raises `ArgumentError`.
+- The per-VM private socket directory is created on a dirty I/O scheduler.
+  Pipe reads and writes stay on normal schedulers (ADR-6).
+
 ### Fixed
 
 - `run/2`, `stream/2` and `stream!/2` now drain and discard pipe-mode stderr
@@ -16,6 +56,31 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   output cap accepts empty stdout and returns an empty partial on overflow.
 - High-level calls clean up the spawned process and I/O tasks even if the
   caller catches an exception during I/O setup or collection.
+- **A kill queued before the shepherd's Port closed is honoured.** When the
+  Port closed while the UDS stayed open, only the first 64 bytes of queued
+  commands were dispatched before the SIGTERM ladder ran, so a queued
+  `SIGKILL` could be replaced by it. The shepherd now dispatches what is
+  already queued (up to 64 KiB) first.
+- **The final teardown SIGKILL always reaches the leader.** It is sent to the
+  process group and to the unreaped leader directly, whatever group the
+  leader is in at that instant. SIGTERM is still sent once to a leader that
+  is in its own group.
+- The shepherd refuses to start if its signal self-pipe cannot be made
+  non-blocking, instead of risking a blocked event loop or signal handler.
+- **Passed descriptors can no longer leak.** They are received and wrapped in
+  monitored NIF resources in one call, including the PTY duplicate, so a
+  spawning process killed mid-handoff leaves no raw descriptor behind; a
+  rejected batch is closed whole.
+- **Abandoned `await_exit/2` calls are forgotten.** A caller that timed out or
+  died no longer stays registered until the child exits.
+- The first stderr chunk read at startup is accounted for before any later
+  one, so the retained tail keeps its order.
+- **cgroup: a shepherd killed during setup no longer strands its leaf**, which
+  made every later spawn on that path fail with "already exists".
+- **cgroup: cleanup after a shepherd crash cannot reach a successor** that
+  reused the same path; it acts only on the directory it created.
+- **cgroup: sub-cgroups with very long or non-UTF-8 names are removed** with
+  the leaf instead of pinning it.
 
 ## [1.7.0] - 2026-11-16
 
