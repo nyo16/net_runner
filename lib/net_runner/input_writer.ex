@@ -39,6 +39,12 @@ defmodule NetRunner.InputWriter do
   time. `nil` closes stdin immediately and starts no task. Every clause
   closes stdin exactly once, after the last chunk.
 
+  A producer that raises, throws or exits has delivered only part of its
+  input. Closing stdin would tell the child that input was complete, so the
+  child is SIGKILLed instead and the failure is re-raised in the task. The
+  link takes an ordinary caller down with it; a caller that traps exits
+  learns of it from `reap/3`.
+
   `buffer` (bytes) controls coalescing for *lazy* enumerables: `0` (the
   default) keeps today's element-granular write-through — interactive stdin
   (PTY REPLs) depends on it — while a positive value batches elements into
@@ -62,10 +68,7 @@ defmodule NetRunner.InputWriter do
   end
 
   def start(pid, input, _buffer) when is_binary(input) do
-    Task.async(fn ->
-      Proc.write(pid, input)
-      Proc.close_stdin(pid)
-    end)
+    start_writer(pid, fn -> Proc.write(pid, input) end)
   end
 
   def start(pid, list, _buffer) when is_list(list) do
@@ -75,25 +78,38 @@ defmodule NetRunner.InputWriter do
     # plus a refc bump per binary, which measured ~20 ms alone. A handful of
     # flat batch binaries cross the boundary for free.
     batches = list_batches(list, @list_coalesce_bytes)
-
-    Task.async(fn ->
-      write_all(batches, pid)
-      Proc.close_stdin(pid)
-    end)
+    start_writer(pid, fn -> write_all(batches, pid) end)
   end
 
   def start(pid, enumerable, 0) do
+    start_writer(pid, fn -> write_all(enumerable, pid) end)
+  end
+
+  def start(pid, enumerable, buffer) when is_integer(buffer) and buffer > 0 do
+    start_writer(pid, fn -> write_coalesced(pid, enumerable, buffer) end)
+  end
+
+  defp start_writer(pid, write) do
     Task.async(fn ->
-      write_all(enumerable, pid)
+      try do
+        write.()
+      catch
+        kind, reason ->
+          # Without this kill, a caller that traps exits kept reading from a
+          # child that was itself still waiting for the rest of its input.
+          kill_child(pid)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
       Proc.close_stdin(pid)
     end)
   end
 
-  def start(pid, enumerable, buffer) when is_integer(buffer) and buffer > 0 do
-    Task.async(fn ->
-      write_coalesced(pid, enumerable, buffer)
-      Proc.close_stdin(pid)
-    end)
+  defp kill_child(pid) do
+    Proc.kill(pid, :sigkill)
+  catch
+    # The server is already gone, and so is its child.
+    :exit, _ -> :ok
   end
 
   @doc """
@@ -198,15 +214,21 @@ defmodule NetRunner.InputWriter do
   Reaps a writer started by `start/3`. Must run in the process that called
   `start/3`.
 
-  `Task.async` links, so an *abnormal* writer exit has already torn the caller
-  down before this runs — the reap exists to stop a *live* writer leaking,
-  which a `:normal` exit signal from the caller would not do.
+  `Task.async` links, so an *abnormal* writer exit has already torn down a
+  caller that does not trap exits before this runs. The reap stops a *live*
+  writer leaking, which a `:normal` exit signal from the caller would not do,
+  and tells a caller that does trap exits that its input failed.
 
-    * `:done` — the reader reached :eof. Join, then kill if wedged.
+    * `:done` — the reader reached :eof. Join, then kill if wedged. Returns
+      `{:error, {:input_failed, reason}}` when the writer died abnormally
+      (`reason` is the task's exit reason: `{exception, stacktrace}` for a
+      raise, `{{:nocatch, value}, stacktrace}` for a throw).
     * `:halted` — the reader stopped early and the child is being killed
-      anyway. There is nothing left to write, so do not wait for it.
+      anyway. There is nothing left to write, so do not wait for it, and a
+      failure of input nobody wanted any more is not reported.
   """
-  @spec reap(Task.t() | nil, :done | :halted, timeout()) :: :ok
+  @spec reap(Task.t() | nil, :done | :halted, timeout()) ::
+          :ok | {:error, {:input_failed, term()}}
   def reap(writer, mode, grace_ms \\ @reap_grace_ms)
 
   def reap(nil, _mode, _grace_ms), do: :ok
@@ -214,8 +236,11 @@ defmodule NetRunner.InputWriter do
   # `grace_ms` caps the join below the default (run/2 passes what is left of
   # its :timeout).
   def reap(writer, :done, grace_ms) do
-    Task.yield(writer, min(grace_ms, @reap_grace_ms)) || Task.shutdown(writer, :brutal_kill)
-    :ok
+    case Task.yield(writer, min(grace_ms, @reap_grace_ms)) ||
+           Task.shutdown(writer, :brutal_kill) do
+      {:exit, reason} -> {:error, {:input_failed, reason}}
+      _joined_or_killed -> :ok
+    end
   end
 
   def reap(writer, :halted, _grace_ms) do

@@ -57,6 +57,10 @@ defmodule NetRunner do
       iodata chunks — the same shapes `stream!/2` accepts. Written by a
       concurrent task while stdout is being read, so an input larger than the
       OS pipe buffers does not deadlock. Stdin is closed after the last chunk.
+      If the enumerable raises, throws or exits part-way, the child is
+      SIGKILLed (its input was incomplete) and the failure propagates to the
+      caller through the writer task's link. A caller that traps exits gets
+      `{:error, {:input_failed, reason}}` instead.
     * `:input_buffer` - bytes of stdin coalescing for a *lazy* `:input`
       enumerable. `0` (default) writes through element-by-element —
       interactive stdin (a PTY REPL fed by a `Stream`) depends on that
@@ -308,14 +312,14 @@ defmodule NetRunner do
 
     # Reaped by its owner. :done only after a natural end of output, and the
     # join never runs past what is left of :timeout; on a timeout or error the
-    # child is being killed and nothing is left to write.
+    # child is being killed and nothing is left to write. A failed :input
+    # outranks the output of the child it was meant for.
     if match?({:error, _}, result) do
       InputWriter.reap(writer, :halted)
+      result
     else
-      InputWriter.reap(writer, :done, remaining_ms(timeout, started))
+      with :ok <- InputWriter.reap(writer, :done, remaining_ms(timeout, started)), do: result
     end
-
-    result
   catch
     kind, reason ->
       InputWriter.reap(writer, :halted)
@@ -371,7 +375,11 @@ defmodule NetRunner do
 
   ## Options
 
-    * `:input` - data to write to stdin (binary or any `Enumerable` of iodata)
+    * `:input` - data to write to stdin (binary or any `Enumerable` of
+      iodata). If the enumerable raises, throws or exits part-way, the child
+      is SIGKILLed and the failure propagates through the writer task's
+      link; a consumer that traps exits gets a `NetRunner.Error` whose
+      reason is `{:input_failed, reason}` when the stream ends
     * `:input_buffer` - bytes of stdin coalescing for a lazy `:input`
       enumerable; `0` (default) writes through element-by-element (what
       interactive stdin wants), a positive value batches elements into
