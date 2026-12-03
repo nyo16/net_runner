@@ -13,6 +13,10 @@ defmodule NetRunner.Error do
       end
       # => {:spawn_failed, {:invalid_args, _}}
 
+  A consumer that traps exits also gets it, with reason
+  `{:input_failed, reason}`, when its `:input` enumerable raised, threw or
+  exited (any other consumer is taken down by the failing writer's link).
+
   A missing executable is not a spawn failure: the child exits `127` (and
   `126` when it cannot be executed), like a shell.
   """

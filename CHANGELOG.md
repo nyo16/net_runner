@@ -6,6 +6,19 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A failing `:input` no longer hangs a caller that traps exits.** When an
+  `:input` enumerable raised, threw or exited, the writer task died without
+  closing stdin. An ordinary caller was taken down by the task's link, but a
+  caller trapping exits (a GenServer, a LiveView) kept reading from a child
+  that was still waiting for input: `stream!/2` and `run/2` without a
+  `:timeout` never returned, and `run/2` with one reported `:timeout`. The
+  child is now SIGKILLed when its input fails, `run/2` returns
+  `{:error, {:input_failed, reason}}` and `stream!/2` raises `NetRunner.Error`
+  with that reason. Callers that do not trap exits still exit with the
+  original failure.
+
 ## [1.7.1] - 2026-12-02
 
 **1.7.0 was tagged but never published to Hex**, so this is the first Hex

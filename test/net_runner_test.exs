@@ -191,6 +191,119 @@ defmodule NetRunnerTest do
     refute Process.alive?(server)
   end
 
+  describe "an :input enumerable that fails part-way" do
+    # The failing writer task logs its crash report.
+    @describetag :capture_log
+
+    # The child prints its pid, then blocks reading stdin: it can only end by
+    # EOF (which a failed writer must not send) or by being killed.
+    @reader ["sh", "-c", "echo $$; exec cat"]
+
+    # Element 2 fails once the gate is open, so a test can see the child's
+    # pid first.
+    defp failing_input(gate, fail) do
+      Stream.map(1..3, fn
+        2 ->
+          await_gate(gate)
+          fail.()
+
+        _ ->
+          "x"
+      end)
+    end
+
+    defp new_gate(state \\ :closed) do
+      gate = :atomics.new(1, [])
+      if state == :open, do: open_gate(gate)
+      gate
+    end
+
+    defp open_gate(gate), do: :atomics.put(gate, 1, 1)
+
+    defp await_gate(gate) do
+      if :atomics.get(gate, 1) == 0 do
+        Process.sleep(1)
+        await_gate(gate)
+      end
+    end
+
+    defp first_line_pid(chunk), do: chunk |> String.split("\n") |> hd() |> String.to_integer()
+
+    for {kind, fail, reason} <- [
+          {"raises", quote(do: fn -> raise "input boom" end),
+           quote(do: {%RuntimeError{message: "input boom"}, [_ | _]})},
+          {"throws", quote(do: fn -> throw(:input_thrown) end),
+           quote(do: {{:nocatch, :input_thrown}, [_ | _]})},
+          {"exits", quote(do: fn -> exit(:input_exited) end), quote(do: :input_exited)}
+        ] do
+      test "stream!/2 raises instead of hanging when it #{kind} and the consumer traps exits" do
+        Process.flag(:trap_exit, true)
+        test = self()
+        gate = new_gate()
+        stream = NetRunner.stream!(@reader, input: failing_input(gate, unquote(fail)))
+
+        error =
+          assert_raise NetRunner.Error, fn ->
+            Enum.each(stream, fn chunk ->
+              send(test, {:chunk, chunk})
+              open_gate(gate)
+            end)
+          end
+
+        assert {:input_failed, unquote(reason)} = error.reason
+        assert_received {:chunk, chunk}
+        assert eventually(fn -> not os_pid_alive?(first_line_pid(chunk)) end)
+        assert_receive {:EXIT, _writer, unquote(reason)}, 1_000
+      end
+
+      test "run/2 returns the failure instead of hanging when it #{kind} and the caller traps exits" do
+        Process.flag(:trap_exit, true)
+        input = failing_input(new_gate(:open), unquote(fail))
+
+        assert {:error, {:input_failed, unquote(reason)}} = NetRunner.run(@reader, input: input)
+        assert_receive {:EXIT, _writer, unquote(reason)}, 1_000
+      end
+    end
+
+    test "a caller that does not trap exits still exits with the original failure" do
+      test = self()
+      gate = new_gate()
+
+      {caller, ref} =
+        spawn_monitor(fn ->
+          @reader
+          |> NetRunner.stream!(input: failing_input(gate, fn -> raise "input boom" end))
+          |> Enum.each(fn chunk ->
+            send(test, {:chunk, chunk})
+            open_gate(gate)
+          end)
+        end)
+
+      assert_receive {:DOWN, ^ref, :process, ^caller, {%RuntimeError{message: "input boom"}, _}},
+                     5_000
+
+      assert_received {:chunk, chunk}
+      assert eventually(fn -> not os_pid_alive?(first_line_pid(chunk)) end)
+    end
+
+    test "a consumer that halts is not told about input it no longer wanted" do
+      Process.flag(:trap_exit, true)
+      gate = new_gate()
+
+      chunks =
+        @reader
+        |> NetRunner.stream!(input: failing_input(gate, fn -> raise "input boom" end))
+        |> Stream.each(fn _chunk ->
+          # The writer has already failed by the time the consumer halts.
+          open_gate(gate)
+          assert_receive {:EXIT, _writer, {%RuntimeError{message: "input boom"}, _}}, 5_000
+        end)
+        |> Enum.take(1)
+
+      assert [_pid_line] = chunks
+    end
+  end
+
   describe "input validation" do
     # Regression: run/2 used to pattern-match {:ok, pid} on Proc.start
     # which raised MatchError when validation failed. Now it returns the
