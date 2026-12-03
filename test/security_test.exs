@@ -188,8 +188,9 @@ defmodule NetRunner.SecurityTest do
       held = beam_fds_linking_to(stdin_link) ++ beam_fds_linking_to(stdout_link)
       assert length(held) == 2, "expected the BEAM's stdin and stdout ends, got #{inspect(held)}"
 
-      pidfds =
-        if :sys.get_state(pid).pidfd, do: beam_fds_linking_to("anon_inode:[pidfd]"), else: []
+      has_pidfd? = :sys.get_state(pid).pidfd != nil
+      pidfds = if has_pidfd?, do: beam_pidfds_for(os_pid), else: []
+      assert has_pidfd? == (pidfds != []), "expected the BEAM's pidfd for #{os_pid}"
 
       for {fd, flags} <- held ++ pidfds do
         assert band(flags, 0o2000000) != 0,
@@ -251,12 +252,27 @@ defmodule NetRunner.SecurityTest do
     end
   end
 
-  # The pipe end or pidfd the BEAM holds for `link` ("pipe:[ino]",
-  # "anon_inode:[pidfd]"), with its fdinfo flags.
+  # The pipe end the BEAM holds for `link` ("pipe:[ino]"), with its fdinfo
+  # flags. The inode belongs to this test's live child, so the descriptor
+  # cannot be closed and reused between the two reads.
   defp beam_fds_linking_to(link) do
     for fd <- File.ls!("/proc/self/fd"),
         File.read_link("/proc/self/fd/#{fd}") == {:ok, link},
         {:ok, info} <- [File.read("/proc/self/fdinfo/#{fd}")],
+        [_, flags] <- [Regex.run(~r/^flags:\s+([0-7]+)$/m, info)],
+        do: {fd, String.to_integer(flags, 8)}
+  end
+
+  # The BEAM's pidfd for `os_pid`, with its fdinfo flags. Every pidfd links to
+  # the same "anon_inode:[pidfd]", so matching on the link also picked up the
+  # pidfds of concurrent tests; one of those could be closed after the
+  # readlink and its number reused by an unrelated descriptor before the
+  # fdinfo read. A pidfd's fdinfo names its target, so a single read gives
+  # both the owner and the flags.
+  defp beam_pidfds_for(os_pid) do
+    for fd <- File.ls!("/proc/self/fd"),
+        {:ok, info} <- [File.read("/proc/self/fdinfo/#{fd}")],
+        Regex.match?(~r/^Pid:\s+#{os_pid}$/m, info),
         [_, flags] <- [Regex.run(~r/^flags:\s+([0-7]+)$/m, info)],
         do: {fd, String.to_integer(flags, 8)}
   end
