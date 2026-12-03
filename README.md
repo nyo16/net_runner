@@ -58,8 +58,7 @@ NetRunner.stream!(~w(sort), input: "cherry\napple\nbanana\n")
 # => "apple\nbanana\ncherry\n"
 
 # Process large files without loading into memory
-File.stream!("huge.csv")
-|> NetRunner.stream!(~w(grep ERROR))
+NetRunner.stream!(~w(grep ERROR), input: File.stream!("huge.csv", 65_536))
 |> Stream.each(&IO.write/1)
 |> Stream.run()
 
@@ -431,7 +430,7 @@ the selected `PATH` to resolve its executable. An unknown mode raises
 
 ## cgroup Support (Linux)
 
-Isolate child processes in a cgroup v2 hierarchy for resource control:
+Run a command, and everything it starts, in its own cgroup v2 leaf, so the whole process tree is killed and removed together. NetRunner does not set resource limits: it enables no controller and writes no `memory.max`, `cpu.max` or `pids.max`.
 
 ```elixir
 {:ok, pid} = Proc.start("my_worker", [],
@@ -533,12 +532,13 @@ end, max_concurrency: 20)
 | Feature | System.cmd | MuonTrap | Exile | **NetRunner** |
 |---------|-----------|----------|-------|---------------|
 | No zombies (BEAM SIGKILL) | - | Yes | - | **Yes** |
-| NIF async I/O + backpressure | - | - | Yes | **Yes** |
+| Backpressure | - | Flow-control window | Yes (NIF) | **Yes (NIF)** |
 | Close stdin independently | - | - | Yes | **Yes** |
-| Process group kills | - | Yes | - | **Yes** |
+| Process group kills | - | Through the cgroup only | - | **Yes** |
 | PTY / terminal emulation | - | - | - | **Yes** |
-| cgroup isolation (Linux) | - | Yes | - | **Yes** |
-| Per-process stats | - | - | - | **Yes** |
+| cgroup containment (Linux) | - | Yes, with resource limits | - | **Yes**, no limits |
+| Exit status from a stream | - | - | Yes | No (`run/2` and `NetRunner.Process` report it) |
+| Per-process stats | - | Daemon only | - | **Yes** |
 | Daemon mode (supervision) | - | Yes | - | **Yes** |
 
 ## Options Reference

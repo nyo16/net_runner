@@ -153,6 +153,6 @@ A Daemon that streams bulk data should pass `process_opts: [pipe_size: :grown]`.
 |----------|-------------|---------------|
 | `System.cmd` / Ports | None — mailbox flooding | OOM on fast producers |
 | `Exile` | Yes — NIF + enif_select | Safe |
-| `MuonTrap` | None — Port-based | OOM on fast producers |
+| `MuonTrap` | Yes — acknowledgement window on its Port (`:stdio_window`) | Bounded by the window |
 | `erlexec` | Limited — single port bottleneck | Bottleneck limits throughput |
 | **NetRunner** | Yes — NIF + enif_select | Safe |
