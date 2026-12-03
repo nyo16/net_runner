@@ -6,6 +6,8 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-02
+
 ### Fixed
 
 - **A failing `:input` no longer hangs a caller that traps exits.** When an
@@ -18,6 +20,14 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   `{:error, {:input_failed, reason}}` and `stream!/2` raises `NetRunner.Error`
   with that reason. Callers that do not trap exits still exit with the
   original failure.
+- **The README streaming example now runs.** It passed a `File.stream!` to
+  `stream!/2` as the command, which raised `FunctionClauseError`; the file
+  belongs in `:input`.
+- **Comparison tables corrected.** MuonTrap has output flow control, a
+  configurable kill delay, statistics and cgroup limits; erlexec has cgroup,
+  window-size and statistics support. The tables also state what NetRunner
+  does not do yet: set cgroup resource limits, and report the exit status of
+  a streamed command.
 
 ## [1.7.1] - 2026-12-02
 
