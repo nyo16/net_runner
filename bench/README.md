@@ -14,6 +14,7 @@ make bench-claims
 make bench-deadlock
 make bench-spawn
 make bench-exec
+make bench-memory
 ```
 
 Equivalently, by hand:
@@ -35,6 +36,7 @@ anything published.
 | `deadlock_probe.exs` | Bisects `run/2 :input` size 16 KiB → 4 MiB against a `stream!/2` control column. A clean `OK`/`HUNG` boundary is the signature of writer/reader serialisation; all-`OK` in both columns is the post-fix state. |
 | `spawn_breakdown.exs` | Attributes spawn cost to phases (`File.dir?`, `priv_dir` resolution, `Watcher.watch`, handshake wait). Sum the phases and interrogate the remainder — the missing time is the `:socket.accept` handshake, not a measurement gap. |
 | `exec_baseline.exs` | `System.cmd/2` vs raw `Port.open({:spawn_executable, …})` vs NetRunner. Establishes the single-`fork`+`exec` floor that NetRunner's two-exec design is measured against. |
+| `memory.exs` | What a live process costs (BEAM memory, descriptors, shepherd RSS); peak VM memory while 1 GiB streams out, while a lazy input streams in, with a slow consumer and with a slow child; what `run/2` holds while collecting; stderr floods; binary retention in a long-lived `Process`; growth per call over thousands of calls. Structural result: every streaming row peaks at a few MiB whatever the payload, and the soak rows are flat. |
 
 ## Reading the numbers
 
